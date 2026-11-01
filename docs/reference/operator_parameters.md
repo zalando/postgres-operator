@@ -181,7 +181,8 @@ Those are top-level keys, containing both leaf keys and groups.
   period between consecutive sync requests. The default is `30m`.
 
 * **repair_period**
-  period between consecutive repair requests. The default is `5m`.
+  period between consecutive repair requests. The default is `5m`. A negative
+  value, e.g. `-1s`, disables the repair scans.
 
 * **set_memory_request_to_limit**
   Set `memory_request` to `memory_limit` for all Postgres clusters (the default
