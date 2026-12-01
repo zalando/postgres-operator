@@ -89,6 +89,7 @@ func TestApiURL(t *testing.T) {
 func TestGetClusterMembers(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
+	replayLag := ReplicationLag(3500000000)
 
 	expectedClusterMemberData := []ClusterMember{
 		{
@@ -109,18 +110,19 @@ func TestGetClusterMembers(t *testing.T) {
 			Timeline: 1,
 			Lag:      math.MaxUint64,
 		}, {
-			Name:     "acid-test-cluster-3",
-			Role:     "replica",
-			State:    "in archive recovery",
-			Timeline: 1,
-			Lag:      3000000000,
+			Name:      "acid-test-cluster-3",
+			Role:      "replica",
+			State:     "in archive recovery",
+			Timeline:  1,
+			Lag:       3000000000,
+			ReplayLag: &replayLag,
 		}}
 
 	json := `{"members": [
 		{"name": "acid-test-cluster-0", "role": "leader", "state": "running", "api_url": "http://192.168.100.1:8008/patroni", "host": "192.168.100.1", "port": 5432, "timeline": 1},
 		{"name": "acid-test-cluster-1", "role": "sync_standby", "state": "streaming", "api_url": "http://192.168.100.2:8008/patroni", "host": "192.168.100.2", "port": 5432, "timeline": 1, "lag": 0},
 		{"name": "acid-test-cluster-2", "role": "replica", "state": "streaming", "api_url": "http://192.168.100.3:8008/patroni", "host": "192.168.100.3", "port": 5432, "timeline": 1, "lag": "unknown"},
-		{"name": "acid-test-cluster-3", "role": "replica", "state": "in archive recovery", "api_url": "http://192.168.100.3:8008/patroni", "host": "192.168.100.3", "port": 5432, "timeline": 1, "lag": 3000000000}
+		{"name": "acid-test-cluster-3", "role": "replica", "state": "in archive recovery", "api_url": "http://192.168.100.3:8008/patroni", "host": "192.168.100.3", "port": 5432, "timeline": 1, "lag": 3000000000, "replay_lag": 3500000000}
 		]}`
 	r := io.NopCloser(bytes.NewReader([]byte(json)))
 
@@ -252,6 +254,48 @@ func TestGetConfig(t *testing.T) {
 	}
 	if !reflect.DeepEqual(expectedPgParameters, pgParameters) {
 		t.Errorf("Postgre parameters differ: expected: %#v, got: %#v", expectedPgParameters, pgParameters)
+	}
+}
+
+func TestGetConfigWithoutParameters(t *testing.T) {
+	tests := []struct {
+		name       string
+		configJson string
+	}{
+		{
+			name:       "postgresql section without parameters key",
+			configJson: `{"ttl": 30, "loop_wait": 10, "retry_timeout": 10, "postgresql": {"use_pg_rewind": true, "use_slots": true}}`,
+		},
+		{
+			name:       "postgresql section set to null",
+			configJson: `{"ttl": 30, "loop_wait": 10, "retry_timeout": 10, "postgresql": null}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
+
+			r := io.NopCloser(bytes.NewReader([]byte(tt.configJson)))
+			response := http.Response{
+				StatusCode: 200,
+				Body:       r,
+			}
+
+			mockClient := mocks.NewMockHTTPClient(ctrl)
+			mockClient.EXPECT().Get(gomock.Any()).Return(&response, nil)
+
+			p := New(logger, mockClient)
+
+			_, pgParameters, err := p.GetConfig(newMockPod("192.168.100.1"))
+			if err != nil {
+				t.Errorf("Could not read Patroni config endpoint: %v", err)
+			}
+			if len(pgParameters) != 0 {
+				t.Errorf("expected no Postgres parameters, got: %#v", pgParameters)
+			}
+		})
 	}
 }
 
