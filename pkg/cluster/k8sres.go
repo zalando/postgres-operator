@@ -411,7 +411,7 @@ PatroniInitDBParams:
 		// The following options are known to have no parameters
 		if v == "true" {
 			switch k {
-			case "data-checksums", "debug", "no-locale", "noclean", "nosync", "sync-only":
+			case "data-checksums", "debug", "no-data-checksums", "no-locale", "noclean", "nosync", "sync-only":
 				config.Bootstrap.Initdb = append(config.Bootstrap.Initdb, k)
 				continue
 			}
