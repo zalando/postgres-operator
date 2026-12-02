@@ -33,9 +33,11 @@ FROM ${BASE_IMAGE}
 RUN apk -U upgrade --no-cache \
     && apk --no-cache add bash c-ares ca-certificates gettext libevent openssl postgresql-client
 
-# newer Alpine images ship klogd with uid 100 / gid 101, which the operator expects for pgbouncer
-RUN (deluser klogd 2>/dev/null || true) && \
-    (delgroup klogd 2>/dev/null || true) && \
+# the operator runs pgbouncer as uid 100 / gid 101, so free these ids if the base image already uses them
+RUN user=$(awk -F: '$3 == 100 {print $1}' /etc/passwd) && \
+    if [ -n "$user" ]; then deluser "$user"; fi && \
+    group=$(awk -F: '$3 == 101 {print $1}' /etc/group) && \
+    if [ -n "$group" ]; then delgroup "$group"; fi && \
     addgroup -g 101 -S pgbouncer && \
     adduser -u 100 -S pgbouncer -G pgbouncer && \
     mkdir -p /etc/pgbouncer /var/log/pgbouncer /var/run/pgbouncer /etc/ssl/certs
