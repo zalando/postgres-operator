@@ -2418,7 +2418,7 @@ func (c *Cluster) generateLogicalBackupJob() (*batchv1.CronJob, error) {
 		[]v1.VolumeMount{},
 		c.OpConfig.SpiloPrivileged, // use same value as for normal DB pods
 		c.OpConfig.SpiloAllowPrivilegeEscalation,
-		c.OpConfig.Resources.SpiloRunAsNonRoot, // use same value as for normal DB pods
+		c.OpConfig.Resources.SpiloRunAsNonRoot, // global operator option only, per-cluster override doesn't apply to the backup job
 		nil,
 	)
 
