@@ -1485,6 +1485,64 @@ See [example RBAC](https://github.com/zalando/postgres-operator/blob/master/mani
 empty [default values of spilo pods](reference/operator_parameters.md#kubernetes-resource-requests)
 will be used.
 
+### S3-compatible multipart uploads
+
+Some S3-compatible endpoints, including some Ceph RGW versions, reject
+the optional request checksums sent by the AWS CLI in the logical backup
+image. If the backup log shows that the endpoint rejects a checksum during
+`aws s3 cp`, set `AWS_REQUEST_CHECKSUM_CALCULATION=WHEN_REQUIRED` for the backup
+container. This keeps required checksums enabled. See the [AWS request checksum
+settings](https://docs.aws.amazon.com/sdkref/latest/guide/feature-dataintegrity.html).
+
+Use the namespace, Secret name and CronJob name from your installation. The
+following examples use these values.
+
+```bash
+namespace=database
+secret=logical-backup-env
+cronjob=logical-backup-demo-cluster
+```
+
+If `logical_backup_cronjob_environment_secret` already names a Secret, add
+the key to that Secret and keep its other keys. For a new backup Secret, create
+it in the PostgreSQL cluster's namespace.
+
+```bash
+kubectl -n "$namespace" create secret generic "$secret" \
+  --from-literal=AWS_REQUEST_CHECKSUM_CALCULATION=WHEN_REQUIRED
+```
+
+For a Helm installation, add the Secret name to the values for your existing
+release and upgrade it.
+
+```yaml
+configLogicalBackup:
+  logical_backup_cronjob_environment_secret: logical-backup-env
+```
+
+For an `OperatorConfiguration` manifest, set
+`configuration.logical_backup.logical_backup_cronjob_environment_secret`.
+For a ConfigMap, set `data.logical_backup_cronjob_environment_secret`.
+Restart the operator to load a change made directly to either configuration.
+The option applies to all logical backup jobs managed by that operator, so the
+named Secret must exist in every namespace where those jobs run. Include the
+checksum key only where the endpoint needs it.
+
+After the operator reconciles the PostgreSQL cluster, check the CronJob
+template. The command prints the Secret name and key when the configuration
+is present.
+
+```bash
+kubectl -n "$namespace" get cronjob "$cronjob" \
+  -o jsonpath='{range .spec.jobTemplate.spec.template.spec.containers[?(@.name=="logical-backup")].env[?(@.name=="AWS_REQUEST_CHECKSUM_CALCULATION")]}{.valueFrom.secretKeyRef.name}{"/"}{.valueFrom.secretKeyRef.key}{"\n"}{end}'
+```
+
+If the reference is missing, confirm that the operator has loaded the setting
+and that the Secret contains the key in the PostgreSQL cluster's namespace.
+Existing Jobs keep their original environment. Verify that the next scheduled
+backup Job completes and creates a new `.sql.gz` object at the configured S3
+destination.
+
 ## Sidecars for Postgres clusters
 
 A list of sidecars is added to each cluster created by the operator. The default
