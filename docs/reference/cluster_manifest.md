@@ -393,7 +393,9 @@ explanation of `ttl` and `loop_wait` parameters.
   could be reconfigured with the help of `patronictl edit-config`. It is the
   responsibility of a user to avoid clashes in names between replication slots
   automatically created by Patroni for cluster members and permanent replication
-  slots. Optional.
+  slots. When a slot is removed from the manifest, the operator retains the
+  pending deletion in memory and retries it if the configuration update
+  fails. Optional.
 
 * **synchronous_mode**
   Patroni `synchronous_mode` parameter value. The default is set to `false`. Optional.
