@@ -666,6 +666,115 @@ func TestConnectionPoolerSync(t *testing.T) {
 	}
 }
 
+func TestConnectionPoolerLookupReinstallOnSchemaOrUserChange(t *testing.T) {
+	tests := []struct {
+		subTest string
+		update  func(*acidv1.ConnectionPooler)
+	}{
+		{
+			subTest: "schema changes",
+			update: func(pooler *acidv1.ConnectionPooler) {
+				pooler.Schema = "new_pooler_schema"
+			},
+		},
+		{
+			subTest: "user changes",
+			update: func(pooler *acidv1.ConnectionPooler) {
+				pooler.User = "new_pooler_user"
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.subTest, func(t *testing.T) {
+			clientSet := fake.NewSimpleClientset()
+			acidClientSet := fakeacidv1.NewSimpleClientset()
+			namespace := "default"
+
+			client := k8sutil.KubernetesClient{
+				StatefulSetsGetter: clientSet.AppsV1(),
+				ServicesGetter:     clientSet.CoreV1(),
+				PodsGetter:         clientSet.CoreV1(),
+				DeploymentsGetter:  clientSet.AppsV1(),
+				PostgresqlsGetter:  acidClientSet.AcidV1(),
+				SecretsGetter:      clientSet.CoreV1(),
+			}
+
+			pg := acidv1.Postgresql{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "acid-fake-cluster",
+					Namespace: namespace,
+				},
+				Spec: acidv1.PostgresSpec{
+					EnableConnectionPooler: boolToPointer(true),
+					ConnectionPooler: &acidv1.ConnectionPooler{
+						Schema: "pooler_schema",
+						User:   "pooler_user",
+					},
+					Volume: acidv1.Volume{
+						Size: "1Gi",
+					},
+				},
+			}
+
+			cluster := New(
+				Config{
+					OpConfig: config.Config{
+						ConnectionPooler: config.ConnectionPooler{
+							ConnectionPoolerDefaultCPURequest:    "100m",
+							ConnectionPoolerDefaultCPULimit:      "100m",
+							ConnectionPoolerDefaultMemoryRequest: "100Mi",
+							ConnectionPoolerDefaultMemoryLimit:   "100Mi",
+							NumberOfInstances:                    k8sutil.Int32ToPointer(1),
+						},
+						PodManagementPolicy: "ordered_ready",
+						Resources: config.Resources{
+							ClusterLabels:        map[string]string{"application": "spilo"},
+							ClusterNameLabel:     "cluster-name",
+							DefaultCPURequest:    "300m",
+							DefaultCPULimit:      "300m",
+							DefaultMemoryRequest: "300Mi",
+							DefaultMemoryLimit:   "300Mi",
+							PodRoleLabel:         "spilo-role",
+						},
+					},
+				}, client, pg, logger, eventRecorder)
+
+			cluster.Name = "acid-fake-cluster"
+			cluster.Namespace = namespace
+
+			_, err := cluster.createService(Master)
+			assert.NoError(t, err)
+			_, err = cluster.createStatefulSet()
+			assert.NoError(t, err)
+
+			lookupCalls := make([][2]string, 0)
+			installLookupFunction := func(schema string, user string) error {
+				lookupCalls = append(lookupCalls, [2]string{schema, user})
+				return nil
+			}
+
+			_, err = cluster.createConnectionPooler(installLookupFunction)
+			assert.NoError(t, err)
+			assert.Equal(t, [][2]string{{"pooler_schema", "pooler_user"}}, lookupCalls)
+
+			oldSpec := pg.DeepCopy()
+			newSpec := pg.DeepCopy()
+			tt.update(newSpec.Spec.ConnectionPooler)
+			cluster.Spec = newSpec.Spec
+			cluster.Postgresql.Spec = newSpec.Spec
+
+			_, err = cluster.syncConnectionPooler(oldSpec, newSpec, installLookupFunction)
+			assert.NoError(t, err)
+			assert.Len(t, lookupCalls, 2)
+			if len(lookupCalls) == 2 {
+				assert.Equal(t, newSpec.Spec.ConnectionPooler.Schema, lookupCalls[1][0])
+				assert.Equal(t, newSpec.Spec.ConnectionPooler.User, lookupCalls[1][1])
+			}
+		})
+	}
+}
+
 func TestConnectionPoolerPodSpec(t *testing.T) {
 	testName := "Test connection pooler pod template generation"
 	var cluster = New(
