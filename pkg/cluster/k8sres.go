@@ -516,11 +516,12 @@ func (c *Cluster) nodeAffinity(nodeReadinessLabel map[string]string, nodeAffinit
 	}
 	if len(nodeReadinessLabel) > 0 {
 		matchExpressions := make([]v1.NodeSelectorRequirement, 0)
-		for k, v := range nodeReadinessLabel {
+		// sorted keys keep the generated affinity stable between syncs
+		for _, k := range slices.Sorted(maps.Keys(nodeReadinessLabel)) {
 			matchExpressions = append(matchExpressions, v1.NodeSelectorRequirement{
 				Key:      k,
 				Operator: v1.NodeSelectorOpIn,
-				Values:   []string{v},
+				Values:   []string{nodeReadinessLabel[k]},
 			})
 		}
 		nodeReadinessSelectorTerm := v1.NodeSelectorTerm{MatchExpressions: matchExpressions}
@@ -613,10 +614,11 @@ func generatePodAntiAffinity(podAffinityTerm v1.PodAffinityTerm, preferredDuring
 }
 
 func generateTopologySpreadConstraints(labels labels.Set, topologySpreadConstraints []v1.TopologySpreadConstraint) []v1.TopologySpreadConstraint {
-	for _, topologySpreadConstraint := range topologySpreadConstraints {
-		topologySpreadConstraint.LabelSelector = &metav1.LabelSelector{MatchLabels: labels}
+	constraints := append([]v1.TopologySpreadConstraint(nil), topologySpreadConstraints...)
+	for i := range constraints {
+		constraints[i].LabelSelector = &metav1.LabelSelector{MatchLabels: labels}
 	}
-	return topologySpreadConstraints
+	return constraints
 }
 
 func tolerations(tolerationsSpec *[]v1.Toleration, podToleration map[string]string) []v1.Toleration {
