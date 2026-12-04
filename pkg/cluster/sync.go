@@ -703,10 +703,23 @@ func (c *Cluster) syncStatefulSet() error {
 		// catching up on those pods is a rolling update, hence it waits for the maintenance window
 		if len(podsToRecreate) == 0 && !c.OpConfig.EnableLazySpiloUpgrade && c.isInMaintenanceWindow(c.Spec.MaintenanceWindows) {
 			for _, pod := range pods {
-				effectivePodImage := getPostgresContainer(&pod.Spec).Image
-				stsImage := getPostgresContainer(&desiredSts.Spec.Template.Spec).Image
+				podImages := make(map[string]string)
+				for _, containers := range [][]v1.Container{pod.Spec.InitContainers, pod.Spec.Containers} {
+					for _, container := range containers {
+						podImages[container.Name] = container.Image
+					}
+				}
+				imageMismatch := false
+				for _, containers := range [][]v1.Container{desiredSts.Spec.Template.Spec.InitContainers, desiredSts.Spec.Template.Spec.Containers} {
+					for _, container := range containers {
+						if podImages[container.Name] != container.Image {
+							imageMismatch = true
+							break
+						}
+					}
+				}
 
-				if stsImage != effectivePodImage {
+				if imageMismatch {
 					if err = c.markRollingUpdateForPod(&pod, "pod not yet restarted due to lazy update"); err != nil {
 						c.logger.Warnf("updating rolling update flag failed for pod %q: %v", pod.Name, err)
 					}
