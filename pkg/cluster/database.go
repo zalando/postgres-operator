@@ -299,6 +299,9 @@ func findUsersFromRotation(rotatedUsers []string, db *sql.DB) (map[string]string
 		}
 		extraUsers[rolname] = roldatesuffix
 	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("error when iterating rows of deprecated users: %v", err)
+	}
 
 	return extraUsers, nil
 }
