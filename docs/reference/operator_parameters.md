@@ -909,7 +909,10 @@ grouped under the `logical_backup` key.
   into account. Default: "30 00 \* \* \*"
 
 * **logical_backup_cronjob_environment_secret**
-  Reference to a Kubernetes secret, which keys will be added as environment variables to the cronjob. Default: ""
+  Name of a Secret in the PostgreSQL cluster's namespace. Each key becomes an
+  environment variable in the logical backup container. For a configuration
+  example, see [S3-compatible multipart uploads](../administrator.md#s3-compatible-multipart-uploads).
+  Default: ""
 
 * **logical_backup_successful_jobs_history_limit**
   number of successful backup jobs to keep in cronjob history. The default is `3`.
