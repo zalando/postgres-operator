@@ -25,6 +25,8 @@ var getMapPairsFromStringTest = []struct {
 	{`search_path:'"$user"`, nil, fmt.Errorf("unmatched quote starting at position 13")},
 	{"", []string{""}, nil},
 	{",,log_statement:all	,", []string{"", "", "log_statement:all", ""}, nil},
+	{"owner:Müller,team:acid", []string{"owner:Müller", "team:acid"}, nil},
+	{`search_path:'"Schéma", public', log_statement:all`, []string{`search_path:'"Schéma", public'`, "log_statement:all"}, nil},
 }
 
 func TestGetMapPairsFromString(t *testing.T) {
