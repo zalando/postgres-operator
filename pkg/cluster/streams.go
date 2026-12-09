@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/lib/pq"
 	acidv1 "github.com/zalando/postgres-operator/v2/pkg/apis/acid.zalan.do/v1"
 	zalandov1 "github.com/zalando/postgres-operator/v2/pkg/apis/zalando.org/v1"
 	"github.com/zalando/postgres-operator/v2/pkg/util"
@@ -92,11 +93,99 @@ func getDistinctApplicationIds(streams []acidv1.Stream) []string {
 	return appIds
 }
 
-func (c *Cluster) syncPublication(dbName string, databaseSlotsList map[string]zalandov1.Slot, slotsToSync *map[string]map[string]string) error {
-	createPublications := make(map[string]string)
-	alterPublications := make(map[string]string)
-	deletePublications := []string{}
+func formatQualifiedTableName(schemaName, tableName string) string {
+	return fmt.Sprintf("%s.%s", pq.QuoteIdentifier(schemaName), pq.QuoteIdentifier(tableName))
+}
 
+func splitQuotedTableList(tableList string) []string {
+	if tableList == "" {
+		return nil
+	}
+
+	var items []string
+	start := 0
+	inQuotes := false
+
+	for i := 0; i < len(tableList); i++ {
+		switch tableList[i] {
+		case '"':
+			if inQuotes && i+1 < len(tableList) && tableList[i+1] == '"' {
+				i++
+				continue
+			}
+			inQuotes = !inQuotes
+		case ',':
+			if !inQuotes {
+				items = append(items, strings.TrimSpace(tableList[start:i]))
+				start = i + 1
+			}
+		}
+	}
+
+	items = append(items, strings.TrimSpace(tableList[start:]))
+	return items
+}
+
+func sameTableList(currentTables, desiredTables string) bool {
+	if currentTables == desiredTables {
+		return true
+	}
+
+	currentList := splitQuotedTableList(currentTables)
+	desiredList := splitQuotedTableList(desiredTables)
+	sort.Strings(currentList)
+	sort.Strings(desiredList)
+
+	return reflect.DeepEqual(currentList, desiredList)
+}
+
+func planPublicationSync(
+	databaseSlotsList map[string]zalandov1.Slot,
+	currentPublications map[string]string,
+	slotsToSync *map[string]map[string]string,
+) (createPublications, alterPublications map[string]string, deletePublications []string) {
+	createPublications = make(map[string]string)
+	alterPublications = make(map[string]string)
+
+	for slotName, slotAndPublication := range databaseSlotsList {
+		newTables := slotAndPublication.Publication
+		tableNames := make([]string, len(newTables))
+		i := 0
+		for t := range newTables {
+			tableName, schemaName := getTableSchema(t)
+			tableNames[i] = formatQualifiedTableName(schemaName, tableName)
+			i++
+		}
+		sort.Strings(tableNames)
+		tableList := strings.Join(tableNames, ", ")
+
+		currentTables, exists := currentPublications[slotName]
+		// if newTables is empty it means that it's definition was removed from streams section
+		// but when slot is defined in manifest we should sync publications, too
+		// by reusing current tables we make sure it is not
+		if len(newTables) == 0 {
+			tableList = currentTables
+		}
+		if !exists {
+			createPublications[slotName] = tableList
+		} else if !sameTableList(currentTables, tableList) {
+			alterPublications[slotName] = tableList
+		} else {
+			(*slotsToSync)[slotName] = slotAndPublication.Slot
+		}
+	}
+
+	// check if there is any deletion
+	for slotName := range currentPublications {
+		if _, exists := databaseSlotsList[slotName]; !exists {
+			deletePublications = append(deletePublications, slotName)
+		}
+	}
+
+	return createPublications, alterPublications, deletePublications
+}
+
+func (c *Cluster) syncPublication(dbName string, databaseSlotsList map[string]zalandov1.Slot, slotsToSync *map[string]map[string]string) error {
 	defer func() {
 		if err := c.closeDbConn(); err != nil {
 			c.logger.Errorf("could not close database connection: %v", err)
@@ -113,40 +202,7 @@ func (c *Cluster) syncPublication(dbName string, databaseSlotsList map[string]za
 		return fmt.Errorf("could not get current publications: %v", err)
 	}
 
-	for slotName, slotAndPublication := range databaseSlotsList {
-		newTables := slotAndPublication.Publication
-		tableNames := make([]string, len(newTables))
-		i := 0
-		for t := range newTables {
-			tableName, schemaName := getTableSchema(t)
-			tableNames[i] = fmt.Sprintf("%s.%s", schemaName, tableName)
-			i++
-		}
-		sort.Strings(tableNames)
-		tableList := strings.Join(tableNames, ", ")
-
-		currentTables, exists := currentPublications[slotName]
-		// if newTables is empty it means that it's definition was removed from streams section
-		// but when slot is defined in manifest we should sync publications, too
-		// by reusing current tables we make sure it is not
-		if len(newTables) == 0 {
-			tableList = currentTables
-		}
-		if !exists {
-			createPublications[slotName] = tableList
-		} else if currentTables != tableList {
-			alterPublications[slotName] = tableList
-		} else {
-			(*slotsToSync)[slotName] = slotAndPublication.Slot
-		}
-	}
-
-	// check if there is any deletion
-	for slotName := range currentPublications {
-		if _, exists := databaseSlotsList[slotName]; !exists {
-			deletePublications = append(deletePublications, slotName)
-		}
-	}
+	createPublications, alterPublications, deletePublications := planPublicationSync(databaseSlotsList, currentPublications, slotsToSync)
 
 	if len(createPublications)+len(alterPublications)+len(deletePublications) == 0 {
 		return nil

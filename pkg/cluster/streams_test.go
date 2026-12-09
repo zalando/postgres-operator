@@ -889,3 +889,96 @@ func TestDeleteStreams(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equalf(t, 0, len(streams.Items), "unexpected number of streams found: got %d, but expected none", len(streams.Items))
 }
+
+func TestFormatQualifiedTableName(t *testing.T) {
+	assert.Equal(t, `"public"."orders"`, formatQualifiedTableName("public", "orders"))
+	assert.Equal(t, `"public"."Orders"`, formatQualifiedTableName("public", "Orders"))
+	assert.Equal(t, `"my-schema"."order-events"`, formatQualifiedTableName("my-schema", "order-events"))
+	assert.Equal(t, `"public"."user"`, formatQualifiedTableName("public", "user"))
+	assert.Equal(t, `"s""a"."t""b"`, formatQualifiedTableName(`s"a`, `t"b`))
+}
+
+func TestPlanPublicationSync(t *testing.T) {
+	slotConfig := map[string]string{
+		"database": dbName,
+		"plugin":   constants.EventStreamSourcePluginType,
+		"type":     "logical",
+	}
+
+	t.Run("creates publication with quoted mixed-case hyphenated and reserved table names", func(t *testing.T) {
+		databaseSlots := map[string]zalandov1.Slot{
+			"fes_foo_app": {
+				Slot: slotConfig,
+				Publication: map[string]acidv1.StreamTable{
+					"Orders":                 {EventType: "orders"},
+					"my-schema.order-events": {EventType: "order-events"},
+					"public.user":            {EventType: "users"},
+				},
+			},
+		}
+		slotsToSync := map[string]map[string]string{}
+
+		creates, alters, drops := planPublicationSync(databaseSlots, map[string]string{}, &slotsToSync)
+
+		assert.Empty(t, alters)
+		assert.Empty(t, drops)
+		assert.Equal(t, map[string]string{
+			"fes_foo_app": `"my-schema"."order-events", "public"."Orders", "public"."user"`,
+		}, creates)
+	})
+
+	t.Run("avoids alter loop across matching quoted lists regardless of database collation order", func(t *testing.T) {
+		databaseSlots := map[string]zalandov1.Slot{
+			"fes_foo_app": {
+				Slot: slotConfig,
+				Publication: map[string]acidv1.StreamTable{
+					"public.Orders": {EventType: "orders"},
+					"public.alpha":  {EventType: "alpha"},
+				},
+			},
+		}
+		currentPublications := map[string]string{
+			// Simulates en_US.UTF-8 database ordering where 'alpha' sorts before 'Orders'
+			"fes_foo_app": `"public"."alpha", "public"."Orders"`,
+		}
+		slotsToSync := map[string]map[string]string{}
+
+		creates, alters, drops := planPublicationSync(databaseSlots, currentPublications, &slotsToSync)
+
+		assert.Empty(t, creates)
+		assert.Empty(t, alters)
+		assert.Empty(t, drops)
+		assert.Equal(t, slotConfig, slotsToSync["fes_foo_app"])
+	})
+
+	t.Run("detects genuine table changes and comma-containing quoted identifiers", func(t *testing.T) {
+		databaseSlots := map[string]zalandov1.Slot{
+			"fes_foo_app": {
+				Slot: slotConfig,
+				Publication: map[string]acidv1.StreamTable{
+					"public.a,b":  {EventType: "ab"},
+					"public.NewT": {EventType: "newt"},
+				},
+			},
+			"fes_foo_manual": {
+				Slot:        slotConfig,
+				Publication: map[string]acidv1.StreamTable{},
+			},
+		}
+		currentPublications := map[string]string{
+			"fes_foo_app":     `"public"."a,b"`,
+			"fes_foo_manual":  `"public"."kept"`,
+			"fes_foo_removed": `"public"."old"`,
+		}
+		slotsToSync := map[string]map[string]string{}
+
+		creates, alters, drops := planPublicationSync(databaseSlots, currentPublications, &slotsToSync)
+
+		assert.Empty(t, creates)
+		assert.Equal(t, map[string]string{
+			"fes_foo_app": `"public"."NewT", "public"."a,b"`,
+		}, alters)
+		assert.Equal(t, []string{"fes_foo_removed"}, drops)
+		assert.Equal(t, slotConfig, slotsToSync["fes_foo_manual"])
+	})
+}
