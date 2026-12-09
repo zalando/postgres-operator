@@ -3,6 +3,7 @@ package cluster
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -147,10 +148,19 @@ func (c *Cluster) majorVersionUpgrade() error {
 	allRunning := true
 	isStandbyCluster := false
 
-	var masterPod *v1.Pod
+	var (
+		masterPod      *v1.Pod
+		memberDataErrs []error
+	)
 
 	for i, pod := range pods {
-		ps, _ := c.patroni.GetMemberData(&pod)
+		ps, err := c.patroni.GetMemberData(&pod)
+		if err != nil {
+			allRunning = false
+			c.logger.Warnf("could not get member data from Patroni API for pod %s: %v", pod.Name, err)
+			memberDataErrs = append(memberDataErrs, fmt.Errorf("pod %s: %w", pod.Name, err))
+			continue
+		}
 
 		if ps.Role == "standby_leader" {
 			isStandbyCluster = true
@@ -169,7 +179,12 @@ func (c *Cluster) majorVersionUpgrade() error {
 		}
 	}
 
-	if masterPod == nil {
+	if masterPod == nil && !isStandbyCluster {
+		if len(memberDataErrs) > 0 {
+			joinedErr := errors.Join(memberDataErrs...)
+			c.logger.Errorf("could not get member data from Patroni API, skipping major version upgrade: %v", joinedErr)
+			return fmt.Errorf("could not get member data from Patroni API: %w", joinedErr)
+		}
 		c.logger.Infof("no master in the cluster, skipping major version upgrade")
 		return nil
 	}
