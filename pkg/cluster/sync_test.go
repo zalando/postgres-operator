@@ -20,15 +20,15 @@ import (
 	"github.com/pkg/errors"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
-	"github.com/zalando/postgres-operator/mocks"
-	acidv1 "github.com/zalando/postgres-operator/pkg/apis/acid.zalan.do/v1"
-	fakeacidv1 "github.com/zalando/postgres-operator/pkg/generated/clientset/versioned/fake"
-	"github.com/zalando/postgres-operator/pkg/spec"
-	"github.com/zalando/postgres-operator/pkg/util"
-	"github.com/zalando/postgres-operator/pkg/util/config"
-	"github.com/zalando/postgres-operator/pkg/util/constants"
-	"github.com/zalando/postgres-operator/pkg/util/k8sutil"
-	"github.com/zalando/postgres-operator/pkg/util/patroni"
+	"github.com/zalando/postgres-operator/v2/mocks"
+	acidv1 "github.com/zalando/postgres-operator/v2/pkg/apis/acid.zalan.do/v1"
+	fakeacidv1 "github.com/zalando/postgres-operator/v2/pkg/generated/clientset/versioned/fake"
+	"github.com/zalando/postgres-operator/v2/pkg/spec"
+	"github.com/zalando/postgres-operator/v2/pkg/util"
+	"github.com/zalando/postgres-operator/v2/pkg/util/config"
+	"github.com/zalando/postgres-operator/v2/pkg/util/constants"
+	"github.com/zalando/postgres-operator/v2/pkg/util/k8sutil"
+	"github.com/zalando/postgres-operator/v2/pkg/util/patroni"
 	"k8s.io/client-go/kubernetes/fake"
 )
 
@@ -1052,4 +1052,38 @@ func TestUpdateSecretNameConflict(t *testing.T) {
 	// the order of secrets to sync is not deterministic, check only first part of the error message
 	expectedError := fmt.Sprintf("syncing secret %s failed: error while checking for password rotation: could not update secret because of user name mismatch", "default/prepared-owner-user.acid-test-cluster.credentials")
 	assert.Contains(t, err.Error(), expectedError)
+}
+
+func TestCreateExtensionsInOrder(t *testing.T) {
+	// hstore_plperl needs hstore and plperl; plperl comes after it in name order
+	requires := map[string][]string{"hstore_plperl": {"hstore", "plperl"}}
+
+	run := func(extensions map[string]string, available ...string) ([]string, []string) {
+		created := make([]string, 0)
+		create := func(extName, schema string) error {
+			if !slices.Contains(available, extName) {
+				return fmt.Errorf("extension %q is not available", extName)
+			}
+			for _, required := range requires[extName] {
+				if !slices.Contains(created, required) {
+					return fmt.Errorf("required extension %q is not installed", required)
+				}
+			}
+			created = append(created, extName)
+			return nil
+		}
+		return created, createExtensionsInOrder(extensions, create)
+	}
+
+	extensions := map[string]string{"hstore": "public", "hstore_plperl": "public", "plperl": "public"}
+	for i := 0; i < 10; i++ { // map order differs from run to run
+		created, errs := run(extensions, "hstore", "hstore_plperl", "plperl")
+		assert.Empty(t, errs)
+		assert.Equal(t, []string{"hstore", "plperl", "hstore_plperl"}, created)
+	}
+
+	// an extension that is not available is reported once, and the others are created
+	created, errs := run(map[string]string{"missing": "public", "hstore": "public"}, "hstore")
+	assert.Equal(t, []string{"hstore"}, created)
+	assert.Equal(t, []string{`extension "missing" is not available`}, errs)
 }

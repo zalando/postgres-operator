@@ -96,7 +96,7 @@ psql -U postgres -h localhost -p 6432
 
 ## Password encryption
 
-Passwords are encrypted using the `scram-sha-256` hashing method by default. Other methods can be configured by changing the `password_encryption` parameter in the cluster manifest:
+Passwords are encrypted using the `scram-sha-256` hashing method by default. Other methods can be configured by changing the `password_encryption` parameter in the cluster manifest (requires an operator restart):
 
 ```yaml
 apiVersion: "acid.zalan.do/v1"
@@ -288,6 +288,33 @@ definitions will be ignored with a prior warning.
 See [infrastructure roles secret](https://github.com/zalando/postgres-operator/blob/master/manifests/infrastructure-roles.yaml)
 and [infrastructure roles configmap](https://github.com/zalando/postgres-operator/blob/master/manifests/infrastructure-roles-configmap.yaml)
 for the examples.
+
+#### Good to know
+
+* Infrastructure roles are read when the operator starts. Restart the operator
+  after creating or changing the referenced secrets, e.g. to rotate a password.
+* A `secretname` without namespace refers to the operator namespace in the CRD
+  configuration, but to the `default` namespace in the ConfigMap. Use the
+  `namespace/name` format to be explicit.
+* `defaultuservalue` and `defaultrolevalue` set the user name and role
+  membership when the secret does not contain them, so the secret only needs
+  the password.
+* For each cluster, the operator stores the role credentials in a secret in
+  the cluster namespace, named after `secret_name_template`, and updates it
+  when the password changes. Sidecars or exporters running next to the cluster
+  can read it.
+
+Example of a monitoring role for the [postgres_exporter](https://github.com/prometheus-community/postgres_exporter),
+whose password is the only key of the secret:
+
+```yaml
+# ConfigMap
+infrastructure_roles_secrets: "secretname:postgres-operator/monitoring-role,passwordkey:password,defaultuservalue:postgres_exporter,defaultrolevalue:pg_monitor"
+```
+
+The exporter of the cluster `acid-minimal-cluster` then reads the user name
+and password from the `postgres-exporter.acid-minimal-cluster.credentials.postgresql.acid.zalan.do`
+secret, with the default `secret_name_template`.
 
 ### Teams API roles
 
@@ -764,10 +791,14 @@ metadata:
   name: acid-minimal-cluster
 spec:
   topologySpreadConstraints:
-    - maxskew: 1
+    - maxSkew: 1
       topologyKey: topology.kubernetes.io/zone
       whenUnsatisfiable: DoNotSchedule
 ```
+
+The operator sets the `labelSelector` of each constraint to the labels of the
+cluster's pods, so pods of the same Postgres cluster are spread among each other.
+A `labelSelector` defined in the manifest is replaced by the operator.
 
 ## In-place major version upgrade
 
@@ -1129,7 +1160,7 @@ When using AWS with gp3 volumes you should set the mode to `mixed` because it
 will also adjust the IOPS and throughput that can be defined in the manifest.
 Check the [AWS docs](https://aws.amazon.com/ebs/general-purpose/) to learn
 about default and maximum values. Keep in mind that AWS rate-limits updating
-volume specs to no more than once every 6 hours.
+volume specs to no more than 4 times within 24 hours.
 
 ```yaml
 spec:

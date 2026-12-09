@@ -14,20 +14,20 @@ import (
 	"time"
 
 	"github.com/sirupsen/logrus"
-	acidv1 "github.com/zalando/postgres-operator/pkg/apis/acid.zalan.do/v1"
-	zalandov1 "github.com/zalando/postgres-operator/pkg/apis/zalando.org/v1"
+	acidv1 "github.com/zalando/postgres-operator/v2/pkg/apis/acid.zalan.do/v1"
+	zalandov1 "github.com/zalando/postgres-operator/v2/pkg/apis/zalando.org/v1"
 
-	"github.com/zalando/postgres-operator/pkg/generated/clientset/versioned/scheme"
-	"github.com/zalando/postgres-operator/pkg/spec"
-	pgteams "github.com/zalando/postgres-operator/pkg/teams"
-	"github.com/zalando/postgres-operator/pkg/util"
-	"github.com/zalando/postgres-operator/pkg/util/config"
-	"github.com/zalando/postgres-operator/pkg/util/constants"
-	"github.com/zalando/postgres-operator/pkg/util/k8sutil"
-	"github.com/zalando/postgres-operator/pkg/util/patroni"
-	"github.com/zalando/postgres-operator/pkg/util/teams"
-	"github.com/zalando/postgres-operator/pkg/util/users"
-	"github.com/zalando/postgres-operator/pkg/util/volumes"
+	"github.com/zalando/postgres-operator/v2/pkg/generated/clientset/versioned/scheme"
+	"github.com/zalando/postgres-operator/v2/pkg/spec"
+	pgteams "github.com/zalando/postgres-operator/v2/pkg/teams"
+	"github.com/zalando/postgres-operator/v2/pkg/util"
+	"github.com/zalando/postgres-operator/v2/pkg/util/config"
+	"github.com/zalando/postgres-operator/v2/pkg/util/constants"
+	"github.com/zalando/postgres-operator/v2/pkg/util/k8sutil"
+	"github.com/zalando/postgres-operator/v2/pkg/util/patroni"
+	"github.com/zalando/postgres-operator/v2/pkg/util/teams"
+	"github.com/zalando/postgres-operator/v2/pkg/util/users"
+	"github.com/zalando/postgres-operator/v2/pkg/util/volumes"
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	v1 "k8s.io/api/core/v1"
@@ -137,10 +137,7 @@ func New(cfg Config, kubeClient k8sutil.KubernetesClient, pgSpec acidv1.Postgres
 	podEventsStore := cache.NewStore(keyFn)
 	podEventsQueue := cache.NewFIFO(keyFn)
 
-	passwordEncryption, ok := pgSpec.Spec.PostgresqlParam.Parameters["password_encryption"]
-	if !ok {
-		passwordEncryption = "scram-sha-256"
-	}
+	passwordEncryption := passwordEncryptionFromSpec(&pgSpec.Spec)
 
 	cluster := &Cluster{
 		Config:         cfg,
@@ -158,7 +155,7 @@ func New(cfg Config, kubeClient k8sutil.KubernetesClient, pgSpec acidv1.Postgres
 			Streams:           make(map[string]*zalandov1.FabricEventStream),
 		},
 		userSyncStrategy: users.DefaultUserSyncStrategy{
-			PasswordEncryption:   passwordEncryption,
+			PasswordEncryption:   string(passwordEncryption),
 			RoleDeletionSuffix:   cfg.OpConfig.RoleDeletionSuffix,
 			AdditionalOwnerRoles: cfg.OpConfig.AdditionalOwnerRoles,
 		},
@@ -176,7 +173,7 @@ func New(cfg Config, kubeClient k8sutil.KubernetesClient, pgSpec acidv1.Postgres
 	cluster.eventRecorder = eventRecorder
 
 	cluster.EBSVolumes = make(map[string]volumes.VolumeProperties)
-	if cfg.OpConfig.StorageResizeMode != "pvc" || cfg.OpConfig.EnableEBSGp3Migration {
+	if cfg.OpConfig.StorageResizeMode != "pvc" {
 		cluster.VolumeResizer = &volumes.EBSVolumeResizer{AWSRegion: cfg.OpConfig.AWSRegion}
 	}
 
@@ -225,7 +222,11 @@ func (c *Cluster) initUsers() error {
 
 	// if team member deprecation is enabled save current state of pgUsers
 	// to check for deleted roles
-	c.pgUsersCache = map[string]spec.PgUser{}
+	// cached users stay until their deprecation succeeded (see syncRoles), so
+	// a failed revoke/rename of a removed team member is retried on the next sync
+	if c.pgUsersCache == nil || !c.OpConfig.EnableTeamMemberDeprecation {
+		c.pgUsersCache = map[string]spec.PgUser{}
+	}
 	if c.OpConfig.EnableTeamMemberDeprecation {
 		for k, v := range c.pgUsers {
 			if v.Origin == spec.RoleOriginTeamsAPI {
@@ -588,15 +589,6 @@ func (c *Cluster) compareStatefulSetWith(statefulSet *appsv1.StatefulSet) *compa
 		reasons = append(reasons, "new statefulset's pod priority class in spec does not match the current one")
 	}
 
-	// lazy Spilo update: modify the image in the statefulset itself but let its pods run with the old image
-	// until they are re-created for other reasons, for example node rotation
-	effectivePodImage := getPostgresContainer(&c.Statefulset.Spec.Template.Spec).Image
-	desiredImage := getPostgresContainer(&statefulSet.Spec.Template.Spec).Image
-	if c.OpConfig.EnableLazySpiloUpgrade && !reflect.DeepEqual(effectivePodImage, desiredImage) {
-		needsReplace = true
-		reasons = append(reasons, "lazy Spilo update: new statefulset's pod image does not match the current one")
-	}
-
 	if needsRollUpdate || needsReplace {
 		match = false
 	}
@@ -628,6 +620,8 @@ func (c *Cluster) compareContainers(description string, setA, setB []v1.Containe
 	checks := []containerCheck{
 		newCheck("new %s's %s (index %d) name does not match the current one",
 			func(a, b v1.Container) bool { return a.Name != b.Name }),
+		newCheck("new %s's %s (index %d) image does not match the current one",
+			func(a, b v1.Container) bool { return a.Image != b.Image }),
 		newCheck("new %s's %s (index %d) readiness probe does not match the current one",
 			func(a, b v1.Container) bool { return !reflect.DeepEqual(a.ReadinessProbe, b.ReadinessProbe) }),
 		newCheck("new %s's %s (index %d) liveness probe does not match the current one",
@@ -644,11 +638,6 @@ func (c *Cluster) compareContainers(description string, setA, setB []v1.Containe
 			func(a, b v1.Container) bool { return !reflect.DeepEqual(a.SecurityContext, b.SecurityContext) }),
 		newCheck("new %s's %s (index %d) volume mounts do not match the current one",
 			func(a, b v1.Container) bool { return !compareVolumeMounts(a.VolumeMounts, b.VolumeMounts) }),
-	}
-
-	if !c.OpConfig.EnableLazySpiloUpgrade {
-		checks = append(checks, newCheck("new %s's %s (index %d) image does not match the current one",
-			func(a, b v1.Container) bool { return a.Image != b.Image }))
 	}
 
 	for index, containerA := range setA {

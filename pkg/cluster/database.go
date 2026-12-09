@@ -11,10 +11,10 @@ import (
 
 	"github.com/lib/pq"
 
-	"github.com/zalando/postgres-operator/pkg/spec"
-	"github.com/zalando/postgres-operator/pkg/util/constants"
-	"github.com/zalando/postgres-operator/pkg/util/retryutil"
-	"github.com/zalando/postgres-operator/pkg/util/users"
+	"github.com/zalando/postgres-operator/v2/pkg/spec"
+	"github.com/zalando/postgres-operator/v2/pkg/util/constants"
+	"github.com/zalando/postgres-operator/v2/pkg/util/retryutil"
+	"github.com/zalando/postgres-operator/v2/pkg/util/users"
 )
 
 const (
@@ -107,6 +107,27 @@ func (c *Cluster) pgConnectionString(dbname string) string {
 		c.systemUsers[constants.SuperuserKeyName].Name,
 		strings.Replace(password, "$", "\\$", -1),
 		constants.PostgresConnectTimeout/time.Second)
+}
+
+func logicalReplicationSlotLagQuery(threshold int64) string {
+	return fmt.Sprintf(`WITH slot_lag AS (
+		SELECT slot_name, pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn) AS lag_bytes
+		FROM pg_replication_slots
+		WHERE slot_type = 'logical'
+	)
+	SELECT slot_name, COALESCE(lag_bytes::text, 'unknown')
+	FROM slot_lag
+	WHERE lag_bytes IS NULL OR lag_bytes > %d`, threshold)
+}
+
+func (c *Cluster) getLaggingLogicalReplicationSlots(podName *spec.NamespacedName, threshold int64) (string, error) {
+	query := logicalReplicationSlotLagQuery(threshold)
+
+	output, err := c.ExecCommand(podName, "psql", "-X", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-U", c.OpConfig.SuperUsername, "-d", "postgres", "-c", query)
+	if err != nil {
+		return "", fmt.Errorf("could not execute logical replication slot lag query: %w", err)
+	}
+	return strings.TrimSpace(output), nil
 }
 
 func (c *Cluster) databaseAccessDisabled() bool {
@@ -277,6 +298,9 @@ func findUsersFromRotation(rotatedUsers []string, db *sql.DB) (map[string]string
 		}
 		extraUsers[rolname] = roldatesuffix
 	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("error when iterating rows of deprecated users: %v", err)
+	}
 
 	return extraUsers, nil
 }
@@ -352,12 +376,17 @@ func (c *Cluster) getDatabases() (dbs map[string]string, err error) {
 	dbs = make(map[string]string)
 
 	for rows.Next() {
+
 		var datname, owner string
 
 		if err = rows.Scan(&datname, &owner); err != nil {
 			return nil, fmt.Errorf("error when processing row: %v", err)
 		}
 		dbs[datname] = owner
+	}
+
+	if err = rows.Err(); err != nil {
+		return nil, fmt.Errorf("error when iterating database rows: %v", err)
 	}
 
 	return dbs, err
