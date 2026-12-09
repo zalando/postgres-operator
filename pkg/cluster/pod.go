@@ -7,7 +7,6 @@ import (
 	"math"
 	"sort"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/Masterminds/semver/v3"
@@ -54,34 +53,6 @@ func (c *Cluster) getRolePods(role PostgresRole) ([]v1.Pod, error) {
 	return pods.Items, nil
 }
 
-// getRollingUpdateReason returns the reason for the rolling update based on the comparison result.
-func (c *Cluster) getRollingUpdateReason(cmp *compareStatefulsetResult) string {
-	// if the only reason is a Spilo image update and lazy update is enabled
-	// provide a different message so a different pod annotation is used
-	if c.OpConfig.EnableLazySpiloUpgrade && isImageDiffOnly(cmp.reasons) {
-		return rollingUpdateLazyUpgradeValue
-	}
-	return "pod changes"
-}
-
-// isImageDiffOnly tells if a changed Spilo image is the only semantic difference.
-// It is reported twice - once for the statefulset and once for the container diff.
-func isImageDiffOnly(reasons []string) bool {
-	if len(reasons) != 2 {
-		return false
-	}
-	statefulsetDiff, containerDiff := false, false
-	for _, reason := range reasons {
-		switch {
-		case reason == lazySpiloUpdateReason:
-			statefulsetDiff = true
-		case strings.Contains(reason, containerImageDiffReason):
-			containerDiff = true
-		}
-	}
-	return statefulsetDiff && containerDiff
-}
-
 // getRollingUpdateAnnotationFromPod returns the value of the rollingUpdate annotation from the given pod
 func (c *Cluster) getRollingUpdateAnnotationFromPod(pod *v1.Pod) string {
 	return pod.GetAnnotations()[rollingUpdatePodAnnotationKey]
@@ -98,9 +69,6 @@ func (c *Cluster) markRollingUpdateForPod(pod *v1.Pod, msg string) error {
 	c.logger.Infof("mark rolling update annotation for %s: reason %s", pod.Name, msg)
 	annotations := make(map[string]string)
 	annotationValue := strconv.FormatBool(true)
-	if msg == rollingUpdateLazyUpgradeValue {
-		annotationValue = rollingUpdateLazyUpgradeValue
-	}
 	annotations[rollingUpdatePodAnnotationKey] = annotationValue
 
 	patchData, err := metaAnnotationsPatch(annotations)
@@ -511,11 +479,20 @@ func (c *Cluster) recreatePods(pods []v1.Pod, switchoverCandidates []spec.Namesp
 	}
 
 	if masterPod != nil {
+		masterPodName := util.NameFromMeta(masterPod.ObjectMeta)
 		// switchover if
 		// 1. we have not observed a new master pod when re-creating former replicas
 		// 2. we know possible switchover targets even when no replicas were recreated
 		// 3. the master pod is actually running (can't switchover a dead master)
+		// 4. the logical replication slot(s) lag is below the configured threshold
 		if newMasterPod == nil && len(replicas) > 0 && !podIsNotRunning(masterPod) {
+			laggingSlots, err := c.getLaggingLogicalReplicationSlots(&masterPodName, logicalReplicationSlotLagThreshold)
+			if err != nil {
+				return fmt.Errorf("could not check logical replication slot lag: %w", err)
+			}
+			if laggingSlots != "" {
+				return fmt.Errorf("postponing switchover, logical replication slot lag exceeds %d bytes (slot_name|lag_bytes): %s", logicalReplicationSlotLagThreshold, laggingSlots)
+			}
 			masterCandidate, err := c.getSwitchoverCandidate(masterPod)
 			if err != nil {
 				// do not recreate master now so it will keep the update annotation and switchover will be retried on next sync
@@ -527,13 +504,12 @@ func (c *Cluster) recreatePods(pods []v1.Pod, switchoverCandidates []spec.Namesp
 		} else if newMasterPod == nil && len(replicas) == 0 {
 			c.logger.Warningf("cannot perform switch over before re-creating the pod: no replicas")
 		} else if podIsNotRunning(masterPod) {
-			c.logger.Warningf("master pod %q is not running, skipping switchover and recreating directly",
-				util.NameFromMeta(masterPod.ObjectMeta))
+			c.logger.Warningf("master pod %q is not running, skipping switchover and recreating directly", masterPodName)
 		}
-		c.logger.Infof("recreating old master pod %q", util.NameFromMeta(masterPod.ObjectMeta))
+		c.logger.Infof("recreating old master pod %q", masterPodName)
 
-		if _, err := c.recreatePod(util.NameFromMeta(masterPod.ObjectMeta)); err != nil {
-			return fmt.Errorf("could not recreate old master pod %q: %v", util.NameFromMeta(masterPod.ObjectMeta), err)
+		if _, err := c.recreatePod(masterPodName); err != nil {
+			return fmt.Errorf("could not recreate old master pod %q: %v", masterPodName, err)
 		}
 	}
 
