@@ -191,11 +191,14 @@ func getMapPairsFromString(value string) (pairs []string, err error) {
 	state := plain
 	var start, quote int
 
-	for i, ch := range strings.Split(value, "") {
-		if (ch == `"` || ch == `'`) && i > 0 && value[i-1] == '\\' {
+	// Iterate over bytes: i is used to slice value, and quotes and commas are
+	// ASCII, so they never occur inside a multi-byte UTF-8 sequence.
+	for i := 0; i < len(value); i++ {
+		ch := value[i]
+		if (ch == '"' || ch == '\'') && i > 0 && value[i-1] == '\\' {
 			fmt.Printf("Parser warning: ecape character '\\' have no effect on quotes inside the configuration value %s\n", value)
 		}
-		if ch == `"` {
+		if ch == '"' {
 			if state == plain {
 				state = doubleQuoted
 				quote = i
@@ -204,7 +207,7 @@ func getMapPairsFromString(value string) (pairs []string, err error) {
 				quote = 0
 			}
 		}
-		if ch == "'" {
+		if ch == '\'' {
 			if state == plain {
 				state = singleQuoted
 				quote = i
@@ -213,7 +216,7 @@ func getMapPairsFromString(value string) (pairs []string, err error) {
 				quote = 0
 			}
 		}
-		if ch == "," && state == plain {
+		if ch == ',' && state == plain {
 			pairs = append(pairs, strings.Trim(value[start:i], " \t"))
 			start = i + 1
 		}
