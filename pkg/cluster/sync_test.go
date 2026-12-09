@@ -1087,3 +1087,53 @@ func TestCreateExtensionsInOrder(t *testing.T) {
 	assert.Equal(t, []string{"hstore"}, created)
 	assert.Equal(t, []string{`extension "missing" is not available`}, errs)
 }
+
+func TestRetryPatroniSlotDeletionAfterPatchFailure(t *testing.T) {
+	const slotName = "manual_repro"
+	configured := acidv1.Patroni{Slots: map[string]map[string]string{
+		slotName: {"type": "logical", "plugin": "pgoutput", "database": "foo"},
+	}}
+	effective := acidv1.Patroni{Slots: map[string]map[string]string{
+		slotName:   configured.Slots[slotName],
+		"external": {"type": "physical"},
+	}}
+	pg := acidv1.Postgresql{Spec: acidv1.PostgresSpec{Patroni: configured}}
+	client, _ := newFakeK8sSyncClient()
+	cluster := New(Config{}, client, pg, logger, eventRecorder)
+
+	mockClient := mocks.NewMockHTTPClient(gomock.NewController(t))
+	slotDeletionResponse := func(status int, responseBody string) func(*http.Request) (*http.Response, error) {
+		return func(req *http.Request) (*http.Response, error) {
+			assert.Equal(t, http.MethodPatch, req.Method)
+			assert.Equal(t, "/config", req.URL.Path)
+			body, err := io.ReadAll(req.Body)
+			assert.NoError(t, err)
+			assert.JSONEq(t, `{"slots":{"manual_repro":null}}`, string(body))
+			return &http.Response{StatusCode: status, Body: io.NopCloser(bytes.NewBufferString(responseBody))}, nil
+		}
+	}
+	gomock.InOrder(
+		mockClient.EXPECT().Do(gomock.Any()).DoAndReturn(slotDeletionResponse(http.StatusConflict, "temporary conflict")),
+		mockClient.EXPECT().Do(gomock.Any()).DoAndReturn(slotDeletionResponse(http.StatusOK, "{}")),
+	)
+	cluster.patroni = patroni.New(patroniLogger, mockClient)
+
+	pod := newMockPod("192.168.100.1")
+	patched, _, err := cluster.checkAndSetGlobalPostgreSQLConfiguration(pod, effective, cluster.Spec.Patroni, nil, nil)
+	assert.NoError(t, err)
+	assert.False(t, patched, "the slot is already configured")
+
+	cluster.Spec.Patroni.Slots = nil
+	patched, _, err = cluster.checkAndSetGlobalPostgreSQLConfiguration(pod, effective, cluster.Spec.Patroni, nil, nil)
+	assert.ErrorContains(t, err, "temporary conflict")
+	assert.False(t, patched)
+
+	patched, _, err = cluster.checkAndSetGlobalPostgreSQLConfiguration(pod, effective, cluster.Spec.Patroni, nil, nil)
+	assert.NoError(t, err)
+	assert.True(t, patched, "the next sync should retry the deletion")
+
+	delete(effective.Slots, slotName)
+	patched, _, err = cluster.checkAndSetGlobalPostgreSQLConfiguration(pod, effective, cluster.Spec.Patroni, nil, nil)
+	assert.NoError(t, err)
+	assert.False(t, patched, "successful deletion must not be sent again")
+}
