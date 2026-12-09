@@ -92,26 +92,14 @@ func getDistinctApplicationIds(streams []acidv1.Stream) []string {
 	return appIds
 }
 
-func (c *Cluster) syncPublication(dbName string, databaseSlotsList map[string]zalandov1.Slot, slotsToSync *map[string]map[string]string) error {
-	createPublications := make(map[string]string)
-	alterPublications := make(map[string]string)
-	deletePublications := []string{}
-
-	defer func() {
-		if err := c.closeDbConn(); err != nil {
-			c.logger.Errorf("could not close database connection: %v", err)
-		}
-	}()
-
-	// check for existing publications
-	if err := c.initDbConnWithName(dbName); err != nil {
-		return fmt.Errorf("could not init database connection: %v", err)
-	}
-
-	currentPublications, err := c.getPublications()
-	if err != nil {
-		return fmt.Errorf("could not get current publications: %v", err)
-	}
+// getPublicationChanges compares the publications required by the slots of a
+// database with its current publications and returns the publications to
+// create, alter and drop. Slots that need no publication change are added to
+// slotsToSync.
+func getPublicationChanges(currentPublications map[string]string, databaseSlotsList map[string]zalandov1.Slot, slotsToSync *map[string]map[string]string) (createPublications, alterPublications map[string]string, deletePublications []string) {
+	createPublications = make(map[string]string)
+	alterPublications = make(map[string]string)
+	deletePublications = []string{}
 
 	for slotName, slotAndPublication := range databaseSlotsList {
 		newTables := slotAndPublication.Publication
@@ -130,6 +118,12 @@ func (c *Cluster) syncPublication(dbName string, databaseSlotsList map[string]za
 		// but when slot is defined in manifest we should sync publications, too
 		// by reusing current tables we make sure it is not
 		if len(newTables) == 0 {
+			// a slot without stream tables and without a publication, e.g. one
+			// defined only in the Patroni section, has no tables to publish
+			if !exists {
+				(*slotsToSync)[slotName] = slotAndPublication.Slot
+				continue
+			}
 			tableList = currentTables
 		}
 		if !exists {
@@ -147,6 +141,28 @@ func (c *Cluster) syncPublication(dbName string, databaseSlotsList map[string]za
 			deletePublications = append(deletePublications, slotName)
 		}
 	}
+
+	return createPublications, alterPublications, deletePublications
+}
+
+func (c *Cluster) syncPublication(dbName string, databaseSlotsList map[string]zalandov1.Slot, slotsToSync *map[string]map[string]string) error {
+	defer func() {
+		if err := c.closeDbConn(); err != nil {
+			c.logger.Errorf("could not close database connection: %v", err)
+		}
+	}()
+
+	// check for existing publications
+	if err := c.initDbConnWithName(dbName); err != nil {
+		return fmt.Errorf("could not init database connection: %v", err)
+	}
+
+	currentPublications, err := c.getPublications()
+	if err != nil {
+		return fmt.Errorf("could not get current publications: %v", err)
+	}
+
+	createPublications, alterPublications, deletePublications := getPublicationChanges(currentPublications, databaseSlotsList, slotsToSync)
 
 	if len(createPublications)+len(alterPublications)+len(deletePublications) == 0 {
 		return nil
