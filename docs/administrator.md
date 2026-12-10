@@ -214,12 +214,22 @@ Note that, changes in `SPILO_CONFIGURATION` env variable under `bootstrap.dcs`
 path are ignored for the diff. They will be applied through Patroni's rest api
 interface, following a restart of all instances.
 
-The operator also support lazy updates of the Spilo image. In this case the
-StatefulSet is only updated, but no rolling update follows. This feature saves
-you a switchover - and hence downtime - when you know pods are re-started later
-anyway, for instance due to the node rotation. To force a rolling update,
-disable this mode by setting the `enable_lazy_spilo_upgrade` to `false` in the
-operator configuration and restart the operator pod.
+When `maintenanceWindows` are defined in the Postgres manifest or in the global
+config and the Spilo image is the only difference, the operator will update the
+StatefulSet and rotate its pods only during these periods. Make sure they are at
+least twice as long as your configured `resync_period` to guarantee that
+operator actions can be triggered.
+
+The operator also supports lazy updates of the Spilo image. In this case only
+the StatefulSet is updated - its pods are left untouched and keep running the
+old image until they are recreated for another reason, such as a Kubernetes
+node rotation. Maintenance windows have no effect on the lazy update. To force
+a rolling update instead, disable this mode by setting
+`enable_lazy_spilo_upgrade` to `false` in the operator configuration and restart
+the operator pod. Pods that were left behind by a previous lazy update are then
+rotated with the next maintenance window if defined. If you cannot wait until
+the next maintenance window you have to set `enable_maintenance_windows` to
+`false` as well.
 
 ## Delete protection via annotations
 

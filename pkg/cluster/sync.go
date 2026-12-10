@@ -588,7 +588,7 @@ func (c *Cluster) syncStatefulSet() error {
 
 		if len(pods) > 0 {
 			for _, pod := range pods {
-				if err = c.markRollingUpdateFlagForPod(&pod, "pod from previous statefulset"); err != nil {
+				if err = c.markRollingUpdateForPod(&pod, "pod from previous statefulset"); err != nil {
 					c.logger.Warnf("marking old pod for rolling update failed: %v", err)
 				}
 				podsToRecreate = append(podsToRecreate, pod)
@@ -602,9 +602,10 @@ func (c *Cluster) syncStatefulSet() error {
 			return fmt.Errorf("could not generate statefulset: %v", err)
 		}
 		c.logger.Debug("syncing statefulsets")
-		// check if there are still pods with a rolling update flag
+		// check if there are still pods with a rolling update annotation
 		for _, pod := range pods {
-			if c.getRollingUpdateFlagFromPod(&pod) {
+			if rollingUpdateRequired := c.getRollingUpdateAnnotationFromPod(&pod); rollingUpdateRequired != "" {
+				c.logger.Debugf("found rolling update annotation %q on pod %q", rollingUpdateRequired, pod.Name)
 				podsToRecreate = append(podsToRecreate, pod)
 			} else {
 				role := PostgresRole(pod.Labels[c.OpConfig.PodRoleLabel])
@@ -650,43 +651,76 @@ func (c *Cluster) syncStatefulSet() error {
 				}
 			}
 		}
+
 		if !cmp.match {
-			if cmp.rollingUpdate {
-				podsToRecreate = make([]v1.Pod, 0)
-				switchoverCandidates = make([]spec.NamespacedName, 0)
-				for _, pod := range pods {
-					if err = c.markRollingUpdateFlagForPod(&pod, "pod changes"); err != nil {
-						return fmt.Errorf("updating rolling update flag for pod failed: %v", err)
+			isImageDiffOnly := len(cmp.reasons) == 1 && strings.Contains(cmp.reasons[0], "image does not match the current one")
+			lazyUpdate := isImageDiffOnly && c.OpConfig.EnableLazySpiloUpgrade
+			shouldDeferUpdate := isImageDiffOnly && !c.isInMaintenanceWindow(c.Spec.MaintenanceWindows)
+
+			if lazyUpdate {
+				c.logger.Debug("lazy Spilo update: new statefulset's pod image does not match the current one")
+				cmp.replace = true
+			}
+
+			if cmp.rollingUpdate && !lazyUpdate {
+				// mark pods for rolling update if we are in a maintenance window
+				if !shouldDeferUpdate {
+					podsToRecreate = make([]v1.Pod, 0)
+					switchoverCandidates = make([]spec.NamespacedName, 0)
+					for _, pod := range pods {
+						if err = c.markRollingUpdateForPod(&pod, "pod changes"); err != nil {
+							return fmt.Errorf("updating rolling update annotation for pod %q failed: %v", pod.Name, err)
+						}
+						podsToRecreate = append(podsToRecreate, pod)
 					}
-					podsToRecreate = append(podsToRecreate, pod)
+				} else {
+					c.logger.Debug("deferring rolling update of pods until next maintenance window")
 				}
 			}
 
-			c.logStatefulSetChanges(c.Statefulset, desiredSts, false, cmp.reasons)
+			if !shouldDeferUpdate || lazyUpdate {
+				c.logStatefulSetChanges(c.Statefulset, desiredSts, false, cmp.reasons)
 
-			if !cmp.replace {
-				if err := c.updateStatefulSet(desiredSts); err != nil {
-					return fmt.Errorf("could not update statefulset: %v", err)
+				if !cmp.replace {
+					if err := c.updateStatefulSet(desiredSts); err != nil {
+						return fmt.Errorf("could not update statefulset: %v", err)
+					}
+				} else {
+					if err := c.replaceStatefulSet(desiredSts); err != nil {
+						return fmt.Errorf("could not replace statefulset: %v", err)
+					}
 				}
 			} else {
-				if err := c.replaceStatefulSet(desiredSts); err != nil {
-					return fmt.Errorf("could not replace statefulset: %v", err)
-				}
+				c.logger.Debug("deferring statefulset update until next maintenance window")
 			}
 		}
 
-		if len(podsToRecreate) == 0 && !c.OpConfig.EnableLazySpiloUpgrade {
-			// even if the desired and the running statefulsets match
-			// there still may be not up-to-date pods on condition
-			//  (a) the lazy update was just disabled
-			// and
-			//  (b) some of the pods were not restarted when the lazy update was still in place
+		// even if the desired and the running statefulsets match
+		// there still may be not up-to-date pods on condition
+		//  (a) the lazy update was just disabled
+		// and
+		//  (b) some of the pods were not restarted when the lazy update was still in place
+		// catching up on those pods is a rolling update, hence it waits for the maintenance window
+		if len(podsToRecreate) == 0 && !c.OpConfig.EnableLazySpiloUpgrade && c.isInMaintenanceWindow(c.Spec.MaintenanceWindows) {
 			for _, pod := range pods {
-				effectivePodImage := getPostgresContainer(&pod.Spec).Image
-				stsImage := getPostgresContainer(&desiredSts.Spec.Template.Spec).Image
+				podImages := make(map[string]string)
+				for _, containers := range [][]v1.Container{pod.Spec.InitContainers, pod.Spec.Containers} {
+					for _, container := range containers {
+						podImages[container.Name] = container.Image
+					}
+				}
+				imageMismatch := false
+				for _, containers := range [][]v1.Container{desiredSts.Spec.Template.Spec.InitContainers, desiredSts.Spec.Template.Spec.Containers} {
+					for _, container := range containers {
+						if podImages[container.Name] != container.Image {
+							imageMismatch = true
+							break
+						}
+					}
+				}
 
-				if stsImage != effectivePodImage {
-					if err = c.markRollingUpdateFlagForPod(&pod, "pod not yet restarted due to lazy update"); err != nil {
+				if imageMismatch {
+					if err = c.markRollingUpdateForPod(&pod, "pod not yet restarted due to lazy update"); err != nil {
 						c.logger.Warnf("updating rolling update flag failed for pod %q: %v", pod.Name, err)
 					}
 					podsToRecreate = append(podsToRecreate, pod)
@@ -745,10 +779,10 @@ func (c *Cluster) syncStatefulSet() error {
 		}
 	}
 
-	// if we get here we also need to re-create the pods (either leftovers from the old
-	// statefulset or those that got their configuration from the outdated statefulset)
+	// if we get here, we need to re-create the pods from the outdated statefulset
+	// or leftovers from an old statefulset
 	if len(podsToRecreate) > 0 {
-		if isSafeToRecreatePods {
+		if isSafeToRecreatePods && len(podsToRecreate) > 0 {
 			c.logger.Info("performing rolling update")
 			c.eventRecorder.Event(c.GetReference(), v1.EventTypeNormal, "Update", "Performing rolling update")
 			if err := c.recreatePods(podsToRecreate, switchoverCandidates); err != nil {
@@ -1363,7 +1397,7 @@ func (c *Cluster) rotatePasswordInSecret(
 					return "", fmt.Errorf("could not list pods of the statefulset: %v", err)
 				}
 				for _, pod := range pods {
-					if err = c.markRollingUpdateFlagForPod(&pod,
+					if err = c.markRollingUpdateForPod(&pod,
 						fmt.Sprintf("replace pod due to password rotation of system user %s", secretUsername)); err != nil {
 						c.logger.Warnf("marking pod for rolling update due to password rotation failed: %v", err)
 					}
@@ -1380,7 +1414,7 @@ func (c *Cluster) rotatePasswordInSecret(
 					return "", fmt.Errorf("could not list pods of the pooler deployment: %v", err)
 				}
 				for _, poolerPod := range poolerPods {
-					if err = c.markRollingUpdateFlagForPod(&poolerPod,
+					if err = c.markRollingUpdateForPod(&poolerPod,
 						fmt.Sprintf("replace pooler pod due to password rotation of pooler user %s", secretUsername)); err != nil {
 						c.logger.Warnf("marking pooler pod for rolling update due to password rotation failed: %v", err)
 					}
@@ -1415,6 +1449,16 @@ func (c *Cluster) updatePgUser(secretUsername string, degraded bool) {
 			pgUser.Degraded = degraded
 			c.systemUsers[key] = pgUser
 			return
+		}
+	}
+}
+
+// pruneDeprecatedUsersCache forgets removed team members once their roles were
+// successfully deprecated. Until then they stay cached and are retried on every sync.
+func (c *Cluster) pruneDeprecatedUsersCache() {
+	for name := range c.pgUsersCache {
+		if _, exists := c.pgUsers[name]; !exists {
+			delete(c.pgUsersCache, name)
 		}
 	}
 }
@@ -1517,6 +1561,8 @@ DBUSERS:
 	if err = c.userSyncStrategy.ExecuteSyncRequests(pgSyncRequests, c.pgDb); err != nil {
 		return fmt.Errorf("error executing sync statements: %v", err)
 	}
+
+	c.pruneDeprecatedUsersCache()
 
 	return nil
 }
@@ -1703,11 +1749,7 @@ func (c *Cluster) syncExtensions(extensions map[string]string) error {
 		}
 	}
 
-	for extName, schema := range createExtensions {
-		if err = c.executeCreateExtension(extName, schema); err != nil {
-			errors = append(errors, err.Error())
-		}
-	}
+	errors = append(errors, createExtensionsInOrder(createExtensions, c.executeCreateExtension)...)
 	for extName, schema := range alterExtensions {
 		if err = c.executeAlterExtension(extName, schema); err != nil {
 			errors = append(errors, err.Error())
@@ -1719,6 +1761,28 @@ func (c *Cluster) syncExtensions(extensions map[string]string) error {
 	}
 
 	return nil
+}
+
+// createExtensionsInOrder creates the extensions in name order and returns the errors.
+// An extension that needs another one of the list (hstore_plperl needs plperl) fails
+// until that one exists, so the failed ones are tried again while a pass creates at
+// least one more.
+func createExtensionsInOrder(extensions map[string]string, create func(extName, schema string) error) []string {
+	pending := slices.Sorted(maps.Keys(extensions))
+	for {
+		failed := make([]string, 0)
+		errors := make([]string, 0)
+		for _, extName := range pending {
+			if err := create(extName, extensions[extName]); err != nil {
+				failed = append(failed, extName)
+				errors = append(errors, err.Error())
+			}
+		}
+		if len(failed) == 0 || len(failed) == len(pending) {
+			return errors
+		}
+		pending = failed
+	}
 }
 
 func (c *Cluster) syncLogicalBackupJob() error {
