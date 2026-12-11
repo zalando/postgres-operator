@@ -11,11 +11,11 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/zalando/postgres-operator/pkg/util/constants"
-	httpclient "github.com/zalando/postgres-operator/pkg/util/httpclient"
+	"github.com/zalando/postgres-operator/v2/pkg/util/constants"
+	httpclient "github.com/zalando/postgres-operator/v2/pkg/util/httpclient"
 
 	"github.com/sirupsen/logrus"
-	acidv1 "github.com/zalando/postgres-operator/pkg/apis/acid.zalan.do/v1"
+	acidv1 "github.com/zalando/postgres-operator/v2/pkg/apis/acid.zalan.do/v1"
 	v1 "k8s.io/api/core/v1"
 )
 
@@ -191,11 +191,12 @@ type ClusterMembers struct {
 
 // ClusterMember cluster member data from Patroni API
 type ClusterMember struct {
-	Name     string         `json:"name"`
-	Role     string         `json:"role"`
-	State    string         `json:"state"`
-	Timeline int            `json:"timeline"`
-	Lag      ReplicationLag `json:"lag,omitempty"`
+	Name      string          `json:"name"`
+	Role      string          `json:"role"`
+	State     string          `json:"state"`
+	Timeline  int             `json:"timeline"`
+	Lag       ReplicationLag  `json:"lag,omitempty"`
+	ReplayLag *ReplicationLag `json:"replay_lag,omitempty"`
 }
 
 type ReplicationLag uint64
@@ -254,12 +255,14 @@ func (p *Patroni) GetConfig(server *v1.Pod) (acidv1.Patroni, map[string]string, 
 		return patroniConfig, nil, err
 	}
 	pgParameters := make(map[string]string)
-	if _, exists := pgConfig["postgresql"]; exists {
-		effectivePostgresql := pgConfig["postgresql"].(map[string]interface{})
-		effectivePgParameters := effectivePostgresql[constants.PatroniPGParametersParameterName].(map[string]interface{})
-		for parameter, value := range effectivePgParameters {
-			strValue := fmt.Sprintf("%v", value)
-			pgParameters[parameter] = strValue
+	if postgresql, exists := pgConfig["postgresql"]; exists {
+		if effectivePostgresql, ok := postgresql.(map[string]interface{}); ok {
+			if effectivePgParameters, ok := effectivePostgresql[constants.PatroniPGParametersParameterName].(map[string]interface{}); ok {
+				for parameter, value := range effectivePgParameters {
+					strValue := fmt.Sprintf("%v", value)
+					pgParameters[parameter] = strValue
+				}
+			}
 		}
 	}
 

@@ -2,22 +2,25 @@ package cluster
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"slices"
+	"math"
 	"sort"
 	"strconv"
 	"time"
+
+	"github.com/Masterminds/semver/v3"
 
 	appsv1 "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
-	acidv1 "github.com/zalando/postgres-operator/pkg/apis/acid.zalan.do/v1"
-	"github.com/zalando/postgres-operator/pkg/spec"
-	"github.com/zalando/postgres-operator/pkg/util"
-	"github.com/zalando/postgres-operator/pkg/util/patroni"
-	"github.com/zalando/postgres-operator/pkg/util/retryutil"
+	acidv1 "github.com/zalando/postgres-operator/v2/pkg/apis/acid.zalan.do/v1"
+	"github.com/zalando/postgres-operator/v2/pkg/spec"
+	"github.com/zalando/postgres-operator/v2/pkg/util"
+	"github.com/zalando/postgres-operator/v2/pkg/util/patroni"
+	"github.com/zalando/postgres-operator/v2/pkg/util/retryutil"
 )
 
 func (c *Cluster) listPods() ([]v1.Pod, error) {
@@ -50,21 +53,27 @@ func (c *Cluster) getRolePods(role PostgresRole) ([]v1.Pod, error) {
 	return pods.Items, nil
 }
 
-// markRollingUpdateFlagForPod sets the indicator for the rolling update requirement
+// getRollingUpdateAnnotationFromPod returns the value of the rollingUpdate annotation from the given pod
+func (c *Cluster) getRollingUpdateAnnotationFromPod(pod *v1.Pod) string {
+	return pod.GetAnnotations()[rollingUpdatePodAnnotationKey]
+}
+
+// markRollingUpdateForPod sets the indicator for the rolling update requirement
 // in the Pod annotation.
-func (c *Cluster) markRollingUpdateFlagForPod(pod *v1.Pod, msg string) error {
-	// no need to patch pod if annotation is already there
-	if c.getRollingUpdateFlagFromPod(pod) {
+func (c *Cluster) markRollingUpdateForPod(pod *v1.Pod, msg string) error {
+	// exit early if rolling update annotation is already set to true
+	if c.getRollingUpdateAnnotationFromPod(pod) == "true" {
 		return nil
 	}
 
 	c.logger.Infof("mark rolling update annotation for %s: reason %s", pod.Name, msg)
-	flag := make(map[string]string)
-	flag[rollingUpdatePodAnnotationKey] = strconv.FormatBool(true)
+	annotations := make(map[string]string)
+	annotationValue := strconv.FormatBool(true)
+	annotations[rollingUpdatePodAnnotationKey] = annotationValue
 
-	patchData, err := metaAnnotationsPatch(flag)
+	patchData, err := metaAnnotationsPatch(annotations)
 	if err != nil {
-		return fmt.Errorf("could not form patch for pod's rolling update flag: %v", err)
+		return fmt.Errorf("could not form patch for pod's rolling update annotation: %v", err)
 	}
 
 	err = retryutil.Retry(1*time.Second, 5*time.Second,
@@ -82,30 +91,16 @@ func (c *Cluster) markRollingUpdateFlagForPod(pod *v1.Pod, msg string) error {
 			return true, nil
 		})
 	if err != nil {
-		return fmt.Errorf("could not patch pod rolling update flag %q: %v", patchData, err)
+		return fmt.Errorf("could not patch pod rolling update annotation %q: %v", patchData, err)
 	}
+
+	// reflect the patch locally, so callers inspecting the annotation right after marking see it
+	if pod.Annotations == nil {
+		pod.Annotations = make(map[string]string)
+	}
+	pod.Annotations[rollingUpdatePodAnnotationKey] = annotationValue
 
 	return nil
-}
-
-// getRollingUpdateFlagFromPod returns the value of the rollingUpdate flag from the given pod
-func (c *Cluster) getRollingUpdateFlagFromPod(pod *v1.Pod) (flag bool) {
-	anno := pod.GetAnnotations()
-	flag = false
-
-	stringFlag, exists := anno[rollingUpdatePodAnnotationKey]
-	if exists {
-		var err error
-		c.logger.Debugf("found rolling update flag on pod %q", pod.Name)
-		if flag, err = strconv.ParseBool(stringFlag); err != nil {
-			c.logger.Warnf("error when parsing %q annotation for the pod %q: expected boolean value, got %q\n",
-				rollingUpdatePodAnnotationKey,
-				types.NamespacedName{Namespace: pod.Namespace, Name: pod.Name},
-				stringFlag)
-		}
-	}
-
-	return flag
 }
 
 func (c *Cluster) deletePods() error {
@@ -250,7 +245,7 @@ func (c *Cluster) MigrateMasterPod(podName spec.NamespacedName) error {
 	}
 	// we may not have a cached statefulset if the initial cluster sync has aborted, revert to the spec in that case
 	masterCandidateName := podName
-	masterCandidatePod := oldMaster
+	var masterCandidatePod *v1.Pod
 	if *c.Statefulset.Spec.Replicas > 1 {
 		if masterCandidateName, err = c.getSwitchoverCandidate(oldMaster); err != nil {
 			return fmt.Errorf("could not find suitable replica pod as candidate for failover: %v", err)
@@ -334,7 +329,7 @@ func (c *Cluster) getPatroniConfig(pod *v1.Pod) (acidv1.Patroni, map[string]stri
 		pgParameters  map[string]string
 	)
 	podName := util.NameFromMeta(pod.ObjectMeta)
-	err := retryutil.Retry(c.OpConfig.PatroniAPICheckInterval, c.OpConfig.PatroniAPICheckTimeout,
+	err := retryutil.Retry(c.OpConfig.PatroniAPICheckInterval.Duration, c.OpConfig.PatroniAPICheckTimeout.Duration,
 		func() (bool, error) {
 			var err error
 			patroniConfig, pgParameters, err = c.patroni.GetConfig(pod)
@@ -355,25 +350,68 @@ func (c *Cluster) getPatroniConfig(pod *v1.Pod) (acidv1.Patroni, map[string]stri
 
 func (c *Cluster) getPatroniMemberData(pod *v1.Pod) (patroni.MemberData, error) {
 	var memberData patroni.MemberData
-	err := retryutil.Retry(c.OpConfig.PatroniAPICheckInterval, c.OpConfig.PatroniAPICheckTimeout,
+	var requestErr error
+	err := retryutil.Retry(c.OpConfig.PatroniAPICheckInterval.Duration, c.OpConfig.PatroniAPICheckTimeout.Duration,
 		func() (bool, error) {
-			var err error
-			memberData, err = c.patroni.GetMemberData(pod)
-
-			if err != nil {
-				return false, err
-			}
-			return true, nil
+			memberData, requestErr = c.patroni.GetMemberData(pod)
+			return requestErr == nil, nil
 		},
 	)
 	if err != nil {
-		return patroni.MemberData{}, fmt.Errorf("could not get member data: %v", err)
+		if requestErr != nil {
+			return patroni.MemberData{}, fmt.Errorf("could not get member data: %w", errors.Join(err, requestErr))
+		}
+		return patroni.MemberData{}, fmt.Errorf("could not get member data: %w", err)
 	}
 	if memberData.State == "creating replica" {
 		return patroni.MemberData{}, fmt.Errorf("replica currently being initialized")
 	}
 
 	return memberData, nil
+}
+
+const minPatroniVersionWithReplicationState = "3.0.4"
+
+func (c *Cluster) getPatroniVersion(pod *v1.Pod) (*semver.Version, error) {
+	memberData, err := c.getPatroniMemberData(pod)
+	if err != nil {
+		return nil, fmt.Errorf("could not get Patroni version: %w", err)
+	}
+	version, err := semver.NewVersion(memberData.Patroni.Version)
+	if err != nil {
+		return nil, fmt.Errorf("could not parse Patroni version %q: %w", memberData.Patroni.Version, err)
+	}
+	return version, nil
+}
+
+// podIsNotRunning returns true if a pod is known to be in a non-running state,
+// e.g. stuck in CreateContainerConfigError, CrashLoopBackOff, ImagePullBackOff, etc.
+// Pods with no status information are not considered non-running, as they may
+// simply not have reported status yet.
+func podIsNotRunning(pod *v1.Pod) bool {
+	if pod.Status.Phase == "" {
+		// No status reported yet — don't treat as non-running
+		return false
+	}
+	if pod.Status.Phase != v1.PodRunning {
+		return true
+	}
+	for _, cs := range pod.Status.ContainerStatuses {
+		if cs.State.Waiting != nil || cs.State.Terminated != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// allPodsRunning returns true only if every pod in the list is in a healthy running state.
+func (c *Cluster) allPodsRunning(pods []v1.Pod) bool {
+	for i := range pods {
+		if podIsNotRunning(&pods[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 func (c *Cluster) recreatePod(podName spec.NamespacedName) (*v1.Pod, error) {
@@ -441,13 +479,23 @@ func (c *Cluster) recreatePods(pods []v1.Pod, switchoverCandidates []spec.Namesp
 	}
 
 	if masterPod != nil {
+		masterPodName := util.NameFromMeta(masterPod.ObjectMeta)
 		// switchover if
 		// 1. we have not observed a new master pod when re-creating former replicas
 		// 2. we know possible switchover targets even when no replicas were recreated
-		if newMasterPod == nil && len(replicas) > 0 {
+		// 3. the master pod is actually running (can't switchover a dead master)
+		// 4. the logical replication slot(s) lag is below the configured threshold
+		if newMasterPod == nil && len(replicas) > 0 && !podIsNotRunning(masterPod) {
+			laggingSlots, err := c.getLaggingLogicalReplicationSlots(&masterPodName, logicalReplicationSlotLagThreshold)
+			if err != nil {
+				return fmt.Errorf("could not check logical replication slot lag: %w", err)
+			}
+			if laggingSlots != "" {
+				return fmt.Errorf("postponing switchover, logical replication slot lag exceeds %d bytes (slot_name|lag_bytes): %s", logicalReplicationSlotLagThreshold, laggingSlots)
+			}
 			masterCandidate, err := c.getSwitchoverCandidate(masterPod)
 			if err != nil {
-				// do not recreate master now so it will keep the update flag and switchover will be retried on next sync
+				// do not recreate master now so it will keep the update annotation and switchover will be retried on next sync
 				return fmt.Errorf("skipping switchover: %v", err)
 			}
 			if err := c.Switchover(masterPod, masterCandidate, false); err != nil {
@@ -455,11 +503,13 @@ func (c *Cluster) recreatePods(pods []v1.Pod, switchoverCandidates []spec.Namesp
 			}
 		} else if newMasterPod == nil && len(replicas) == 0 {
 			c.logger.Warningf("cannot perform switch over before re-creating the pod: no replicas")
+		} else if podIsNotRunning(masterPod) {
+			c.logger.Warningf("master pod %q is not running, skipping switchover and recreating directly", masterPodName)
 		}
-		c.logger.Infof("recreating old master pod %q", util.NameFromMeta(masterPod.ObjectMeta))
+		c.logger.Infof("recreating old master pod %q", masterPodName)
 
-		if _, err := c.recreatePod(util.NameFromMeta(masterPod.ObjectMeta)); err != nil {
-			return fmt.Errorf("could not recreate old master pod %q: %v", util.NameFromMeta(masterPod.ObjectMeta), err)
+		if _, err := c.recreatePod(masterPodName); err != nil {
+			return fmt.Errorf("could not recreate old master pod %q: %v", masterPodName, err)
 		}
 	}
 
@@ -471,8 +521,13 @@ func (c *Cluster) getSwitchoverCandidate(master *v1.Pod) (spec.NamespacedName, e
 	var members []patroni.ClusterMember
 	candidates := make([]patroni.ClusterMember, 0)
 	syncCandidates := make([]patroni.ClusterMember, 0)
+	patroniVersion, err := c.getPatroniVersion(master)
+	if err != nil {
+		return spec.NamespacedName{}, err
+	}
+	streamingStateAvailable := patroniVersion.GreaterThanEqual(semver.MustParse(minPatroniVersionWithReplicationState))
 
-	err := retryutil.Retry(c.OpConfig.PatroniAPICheckInterval, c.OpConfig.PatroniAPICheckTimeout,
+	err = retryutil.Retry(c.OpConfig.PatroniAPICheckInterval.Duration, c.OpConfig.PatroniAPICheckTimeout.Duration,
 		func() (bool, error) {
 			var err error
 			members, err = c.patroni.GetClusterMembers(master)
@@ -480,12 +535,17 @@ func (c *Cluster) getSwitchoverCandidate(master *v1.Pod) (spec.NamespacedName, e
 				return false, err
 			}
 
-			// look for SyncStandby candidates (which also implies pod is in running state)
+			// Promoting a replica in archive recovery can lose WAL not yet archived by the primary.
+			// Patroni 3.0.4 introduced detailed state; older versions report both cases as running.
 			for _, member := range members {
+				if streamingStateAvailable && member.State != "streaming" ||
+					!streamingStateAvailable && member.State != "running" {
+					continue
+				}
 				if PostgresRole(member.Role) == SyncStandby {
 					syncCandidates = append(syncCandidates, member)
 				}
-				if PostgresRole(member.Role) != Leader && PostgresRole(member.Role) != StandbyLeader && slices.Contains([]string{"running", "streaming", "in archive recovery"}, member.State) {
+				if PostgresRole(member.Role) != Leader && PostgresRole(member.Role) != StandbyLeader {
 					candidates = append(candidates, member)
 				}
 			}
@@ -512,19 +572,38 @@ func (c *Cluster) getSwitchoverCandidate(master *v1.Pod) (spec.NamespacedName, e
 
 	// pick candidate with lowest lag
 	if len(syncCandidates) > 0 {
-		sort.Slice(syncCandidates, func(i, j int) bool {
-			return syncCandidates[i].Lag < syncCandidates[j].Lag
-		})
+		if !sortSwitchoverCandidates(syncCandidates) {
+			c.logger.Infof("replay lag unavailable for one or more switchover candidates; falling back to legacy lag")
+		}
 		return spec.NamespacedName{Namespace: master.Namespace, Name: syncCandidates[0].Name}, nil
 	}
 	if len(candidates) > 0 {
-		sort.Slice(candidates, func(i, j int) bool {
-			return candidates[i].Lag < candidates[j].Lag
-		})
+		if !sortSwitchoverCandidates(candidates) {
+			c.logger.Infof("replay lag unavailable for one or more switchover candidates; falling back to legacy lag")
+		}
 		return spec.NamespacedName{Namespace: master.Namespace, Name: candidates[0].Name}, nil
 	}
 
 	return spec.NamespacedName{}, fmt.Errorf("no switchover candidate found")
+}
+
+func sortSwitchoverCandidates(candidates []patroni.ClusterMember) bool {
+	useReplayLag := true
+	for _, candidate := range candidates {
+		// Patroni may report replay lag as "unknown", represented by the max uint64 sentinel.
+		if candidate.ReplayLag == nil || *candidate.ReplayLag == patroni.ReplicationLag(math.MaxUint64) {
+			useReplayLag = false
+			break
+		}
+	}
+
+	sort.Slice(candidates, func(i, j int) bool {
+		if useReplayLag {
+			return *candidates[i].ReplayLag < *candidates[j].ReplayLag
+		}
+		return candidates[i].Lag < candidates[j].Lag
+	})
+	return useReplayLag
 }
 
 func (c *Cluster) podIsEndOfLife(pod *v1.Pod) (bool, error) {

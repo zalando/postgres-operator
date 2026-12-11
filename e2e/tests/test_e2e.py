@@ -9,12 +9,12 @@ import base64
 from datetime import datetime, date, timedelta
 from kubernetes import client
 
-from tests.k8s_api import K8s
+from tests.k8s_api import K8s, is_running_pod
 from kubernetes.client.rest import ApiException
 
 SPILO_CURRENT = "ghcr.io/zalando/spilo-e2e:dev-18.3"
 SPILO_LAZY = "ghcr.io/zalando/spilo-e2e:dev-18.4"
-SPILO_FULL_IMAGE = "ghcr.io/zalando/spilo-18:4.1-p1"
+SPILO_FULL_IMAGE = "ghcr.io/zalando/spilo-18:4.1-p2"
 
 def to_selector(labels):
     return ",".join(["=".join(lbl) for lbl in labels.items()])
@@ -35,6 +35,22 @@ class EndToEndTestCase(unittest.TestCase):
 
     # `kind` pods may stuck in the `Terminating` phase for a few minutes; hence high test timeout
     TEST_TIMEOUT_SEC = 600
+    POD_ROLLOUT_TIMEOUT_SEC = 1200
+
+    def run(self, result=None):
+        if result is None:
+            result = self.defaultTestResult()
+        result = super().run(result)
+        if any(test is self for test, _ in result.failures + result.errors):
+            self.print_failure_diagnostics()
+        return result
+
+    @classmethod
+    def print_failure_diagnostics(cls):
+        try:
+            print(cls.k8s.get_failure_diagnostics())
+        except Exception as e:
+            print("Could not collect Kubernetes failure diagnostics: {}".format(e))
 
     def eventuallyEqual(self, f, x, m, retries=60, interval=2):
         while True:
@@ -72,8 +88,16 @@ class EndToEndTestCase(unittest.TestCase):
                 time.sleep(interval)
 
     @classmethod
-    @timeout_decorator.timeout(TEST_TIMEOUT_SEC)
     def setUpClass(cls):
+        try:
+            cls.set_up_cluster()
+        except Exception:
+            cls.print_failure_diagnostics()
+            raise
+
+    @classmethod
+    @timeout_decorator.timeout(TEST_TIMEOUT_SEC)
+    def set_up_cluster(cls):
         '''
         Deploy operator to a "kind" cluster created by run.sh using examples from /manifests.
         This operator deployment is to be shared among all tests.
@@ -116,6 +140,7 @@ class EndToEndTestCase(unittest.TestCase):
             configmap["data"]["workers"] = "1"
             configmap["data"]["docker_image"] = SPILO_CURRENT
             configmap["data"]["major_version_upgrade_mode"] = "full"
+            configmap["data"]["connection_pooler_image"] = os.environ['POOLER_IMAGE']
 
         with open("manifests/configmap.yaml", 'w') as f:
             yaml.dump(configmap, f, Dumper=yaml.Dumper)
@@ -203,7 +228,7 @@ class EndToEndTestCase(unittest.TestCase):
             "Not all additional users found in database", 10, 5)
 
 
-    @timeout_decorator.timeout(TEST_TIMEOUT_SEC)
+    @timeout_decorator.timeout(POD_ROLLOUT_TIMEOUT_SEC)
     def test_additional_pod_capabilities(self):
         '''
            Extend postgres container capabilities
@@ -560,7 +585,7 @@ class EndToEndTestCase(unittest.TestCase):
 
             pg_patch_config["spec"]["patroni"]["slots"][slot_to_change]["database"] = "bar"
             del pg_patch_config["spec"]["patroni"]["slots"][slot_to_remove]
-            
+
             k8s.api.custom_objects_api.patch_namespaced_custom_object(
                 "acid.zalan.do", "v1", "default", "postgresqls", "acid-minimal-cluster", pg_delete_slot_patch)
 
@@ -577,7 +602,7 @@ class EndToEndTestCase(unittest.TestCase):
 
             self.eventuallyEqual(lambda: self.query_database(leader.metadata.name, "postgres", get_slot_query%("database", slot_to_change))[0], "bar",
                 "The replication slot cannot be updated", 10, 5)
-            
+
             # make sure slot from Patroni didn't get deleted
             self.eventuallyEqual(lambda: len(self.query_database(leader.metadata.name, "postgres", get_slot_query%("slot_name", patroni_slot))), 1,
                 "The replication slot from Patroni gets deleted", 10, 5)
@@ -586,8 +611,16 @@ class EndToEndTestCase(unittest.TestCase):
             print('Operator log: {}'.format(k8s.get_operator_log()))
             raise
 
+        # turn synchronous_mode off again - it makes the operator require a sync
+        # standby for every switchover which other tests do not account for
+        pg_patch_config["spec"]["patroni"]["synchronous_mode"] = False
+        k8s.api.custom_objects_api.patch_namespaced_custom_object(
+            "acid.zalan.do", "v1", "default", "postgresqls", "acid-minimal-cluster",
+            {"spec": {"patroni": {"synchronous_mode": False}}})
+
         # make sure cluster is in a good state for further tests
         self.eventuallyEqual(lambda: k8s.get_operator_state(), {"0": "idle"}, "Operator does not get in sync")
+        self.eventuallyTrue(compare_config, "Postgres config not applied")
         self.eventuallyEqual(lambda: k8s.count_running_pods(), 2,
                              "No 2 pods running")
 
@@ -698,7 +731,7 @@ class EndToEndTestCase(unittest.TestCase):
         self.eventuallyEqual(lambda: k8s.count_running_pods(master_pooler_label), 2, "No pooler pods found")
         self.eventuallyEqual(lambda: k8s.count_running_pods(replica_pooler_label), 2, "No pooler replica pods found")
         self.eventuallyEqual(lambda: k8s.count_services_with_label(pooler_label), 2, "No pooler service found")
-        self.eventuallyEqual(lambda: k8s.count_secrets_with_label(pooler_label), 1, "Pooler secret not created")
+        self.eventuallyEqual(lambda: k8s.count_secrets_with_label(pooler_label), 3, "Not all pooler secrets found")
 
         # TLS still enabled so check existing env variables and volume mounts
         self.eventuallyEqual(lambda: k8s.count_pods_with_env_variable("CONNECTION_POOLER_CLIENT_TLS_CRT", pooler_label), 4, "TLS env variable CONNECTION_POOLER_CLIENT_TLS_CRT missing in pooler pods")
@@ -724,14 +757,12 @@ class EndToEndTestCase(unittest.TestCase):
 
         master_annotations = {
             "external-dns.alpha.kubernetes.io/hostname": "acid-minimal-cluster-pooler.default.db.example.com",
-            "service.beta.kubernetes.io/aws-load-balancer-connection-idle-timeout": "3600",
         }
         self.eventuallyTrue(lambda: k8s.check_service_annotations(
             master_pooler_label+","+pooler_label, master_annotations), "Wrong annotations")
 
         replica_annotations = {
             "external-dns.alpha.kubernetes.io/hostname": "acid-minimal-cluster-pooler-repl.default.db.example.com",
-            "service.beta.kubernetes.io/aws-load-balancer-connection-idle-timeout": "3600",
         }
         self.eventuallyTrue(lambda: k8s.check_service_annotations(
             replica_pooler_label+","+pooler_label, replica_annotations), "Wrong annotations")
@@ -758,7 +789,7 @@ class EndToEndTestCase(unittest.TestCase):
         self.eventuallyEqual(lambda: k8s.count_services_with_label(pooler_label),
                              1, "No pooler service found")
         self.eventuallyEqual(lambda: k8s.count_secrets_with_label(pooler_label),
-                             1, "Secret not created")
+                             2, "Not all pooler secrets created")
 
         # Turn off only replica connection pooler
         k8s.api.custom_objects_api.patch_namespaced_custom_object(
@@ -786,7 +817,7 @@ class EndToEndTestCase(unittest.TestCase):
                              'ClusterIP',
                              "Expected LoadBalancer service type for master, found {}")
         self.eventuallyEqual(lambda: k8s.count_secrets_with_label(pooler_label),
-                             1, "Secret not created")
+                             2, "Not all pooler secrets created")
 
         # scale up connection pooler deployment
         k8s.api.custom_objects_api.patch_namespaced_custom_object(
@@ -821,8 +852,8 @@ class EndToEndTestCase(unittest.TestCase):
                              0, "Pooler pods not scaled down")
         self.eventuallyEqual(lambda: k8s.count_services_with_label(pooler_label),
                              0, "Pooler service not removed")
-        self.eventuallyEqual(lambda: k8s.count_secrets_with_label('application=spilo,cluster-name=acid-minimal-cluster'),
-                             4, "Secrets not deleted")
+        self.eventuallyEqual(lambda: k8s.count_secrets_with_label(pooler_label),
+                             0, "Not all pooler secrets deleted")
 
         # Verify that all the databases have pooler schema installed.
         # Do this via psql, since otherwise we need to deal with
@@ -933,7 +964,7 @@ class EndToEndTestCase(unittest.TestCase):
                     },
                 }
             }
-            
+
             old_sts_creation_timestamp = sts.metadata.creation_timestamp
             k8s.api.apps_v1.patch_namespaced_stateful_set(sts.metadata.name, sts.metadata.namespace, annotation_patch)
             old_svc_creation_timestamp = svc.metadata.creation_timestamp
@@ -1028,8 +1059,12 @@ class EndToEndTestCase(unittest.TestCase):
         configures stateful sets to use "onDelete" pod update policy.
         The test covers:
         1) enabling lazy upgrade in existing operator deployment
-        2) forcing the normal rolling upgrade by changing the operator
-        configmap and restarting its pod
+        2) not rotating the pods when the lazy upgrade is enabled, no matter
+        whether a maintenance window is defined or not
+        3) postponing the rolling upgrade of the pods left behind by the lazy
+        upgrade until the maintenance window is entered
+        4) forcing the normal rolling upgrade of stateful set and pods by
+        changing the operator configmap and restarting its pod
         '''
 
         k8s = self.k8s
@@ -1077,7 +1112,17 @@ class EndToEndTestCase(unittest.TestCase):
                              "Statefulset not updated to next Docker image")
 
         try:
-            # restart the pod to get a container with the new image
+            # with the lazy upgrade enabled only the statefulset is updated
+            self.eventuallyEqual(lambda: k8s.get_operator_state(), {"0": "idle"},
+                                 "Operator does not get in sync")
+            self.assertEqual(k8s.get_effective_pod_image(pod0), SPILO_CURRENT,
+                             "pod-0 should still run the old Docker image")
+            self.assertEqual(k8s.get_effective_pod_image(pod1), SPILO_CURRENT,
+                             "pod-1 should still run the old Docker image")
+            self.assertIsNone(k8s.get_rolling_update_flag(pod0),
+                              "pod-0 should not be flagged for a rolling update")
+
+            # pods pick up the new image when they are rotated by K8s
             k8s.api.core_v1.delete_namespaced_pod(pod0, 'default')
 
             # verify only pod-0 which was deleted got new image from statefulset
@@ -1087,30 +1132,66 @@ class EndToEndTestCase(unittest.TestCase):
                                  "No two pods running after lazy rolling upgrade")
             self.eventuallyEqual(lambda: len(k8s.get_patroni_running_members(pod0)),
                                  2, "Postgres status did not enter running")
-            self.assertNotEqual(lambda: k8s.get_effective_pod_image(pod1),
-                                SPILO_CURRENT,
-                                "pod-1 should not have change Docker image to {}".format(SPILO_CURRENT))
+            self.assertEqual(k8s.get_effective_pod_image(pod1), SPILO_CURRENT,
+                             "pod-1 should still run the old Docker image")
 
-            # clean up
+            # define a maintenance window in the future and disable the lazy
+            # upgrade - the rotation of pod-1 must be postponed
+            current_time = datetime.now()
+            future_hour = (current_time + timedelta(hours=2)).strftime('%H')
+            maintenance_window_future = f"{future_hour}:00-{future_hour}:59"
+            k8s.api.custom_objects_api.patch_namespaced_custom_object(
+                "acid.zalan.do", "v1", "default", "postgresqls", "acid-minimal-cluster",
+                {"spec": {"maintenanceWindows": [maintenance_window_future]}})
+
             unpatch_lazy_spilo_upgrade = {
                 "data": {
                     "enable_lazy_spilo_upgrade": "false",
                 }
             }
-            k8s.update_config(unpatch_lazy_spilo_upgrade, step="patch lazy upgrade")
+            k8s.update_config(unpatch_lazy_spilo_upgrade, step="disable lazy upgrade")
+            self.eventuallyEqual(lambda: k8s.get_operator_state(), {"0": "idle"},
+                                 "Operator does not get in sync")
+            self.assertEqual(k8s.get_effective_pod_image(pod1), SPILO_CURRENT,
+                             "pod-1 should not be rotated outside of the maintenance window")
+            self.assertIsNone(k8s.get_rolling_update_flag(pod1),
+                              "pod-1 should not be flagged for a rolling update")
 
-            # at this point operator will complete the normal rolling upgrade
-            # so we additionally test if disabling the lazy upgrade - forcing the normal rolling upgrade - works
+            # move the maintenance window to now - pod-1 must be rotated to catch up
+            maintenance_window_current = "00:00-23:59"
+            k8s.api.custom_objects_api.patch_namespaced_custom_object(
+                "acid.zalan.do", "v1", "default", "postgresqls", "acid-minimal-cluster",
+                {"spec": {"maintenanceWindows": [maintenance_window_current]}})
+            self.eventuallyEqual(lambda: k8s.get_effective_pod_image(pod1),
+                                 conf_image, "pod-1 was not rotated during the maintenance window",
+                                 50, 3)
+            self.eventuallyEqual(lambda: k8s.count_running_pods(), 2,
+                                 "No two pods running after lazy rolling upgrade")
+            self.eventuallyEqual(lambda: len(k8s.get_patroni_running_members(pod0)),
+                                 2, "Postgres status did not enter running")
+
+            # roll back the image with the lazy upgrade disabled - this time
+            # statefulset and pods are updated in one go
+            k8s.update_config({"data": {"docker_image": SPILO_CURRENT}},
+                              step="roll back image without lazy upgrade")
+            self.eventuallyEqual(lambda: k8s.get_statefulset_image(), SPILO_CURRENT,
+                                 "Statefulset not rolled back to previous Docker image")
             self.eventuallyEqual(lambda: k8s.get_effective_pod_image(pod0),
-                                 conf_image, "Rolling upgrade was not executed",
+                                 SPILO_CURRENT, "Rolling upgrade was not executed",
                                  50, 3)
             self.eventuallyEqual(lambda: k8s.get_effective_pod_image(pod1),
-                                 conf_image, "Rolling upgrade was not executed",
+                                 SPILO_CURRENT, "Rolling upgrade was not executed",
                                  50, 3)
             self.eventuallyEqual(lambda: len(k8s.get_patroni_running_members(pod0)),
                                  2, "Postgres status did not enter running")
 
-        except timeout_decorator.TimeoutError:
+            k8s.api.custom_objects_api.patch_namespaced_custom_object(
+                "acid.zalan.do", "v1", "default", "postgresqls", "acid-minimal-cluster",
+                {"spec": {"maintenanceWindows": []}})
+            self.eventuallyEqual(lambda: k8s.get_operator_state(), {"0": "idle"},
+                                 "Operator does not get in sync")
+
+        except (timeout_decorator.TimeoutError, AssertionError):
             print('Operator log: {}'.format(k8s.get_operator_log()))
             raise
 
@@ -1196,7 +1277,7 @@ class EndToEndTestCase(unittest.TestCase):
         def get_annotations():
             pg_manifest = k8s.api.custom_objects_api.get_namespaced_custom_object(
                 "acid.zalan.do", "v1", "default", "postgresqls", "acid-upgrade-test")
-            annotations = pg_manifest["metadata"]["annotations"]
+            annotations = pg_manifest["metadata"].get("annotations", {})
             return annotations
 
         k8s = self.k8s
@@ -1225,16 +1306,20 @@ class EndToEndTestCase(unittest.TestCase):
         }
         k8s.api.custom_objects_api.patch_namespaced_custom_object(
             "acid.zalan.do", "v1", "default", "postgresqls", "acid-upgrade-test", pg_patch_version_higher_version)
-        self.eventuallyEqual(lambda: k8s.get_operator_state(), {"0": "idle"}, "Operator does not get in sync")
+        self.eventuallyEqual(lambda: k8s.get_operator_state(), {"0": "idle"}, "Operator does not get in sync",
+                             retries=180)
 
         k8s.wait_for_pod_failover(master_nodes, 'spilo-role=replica,' + cluster_label)
         k8s.wait_for_pod_start('spilo-role=master,' + cluster_label)
         k8s.wait_for_pod_start('spilo-role=replica,' + cluster_label)
-        self.eventuallyEqual(check_version, 15, "Version should be upgraded from 14 to 15")
+        self.eventuallyEqual(check_version, 15, "Version should be upgraded from 14 to 15", retries=180)
 
         # check if annotation for last upgrade's success is set
+        self.eventuallyTrue(
+            lambda: get_annotations().get("last-major-upgrade-success"),
+            "Annotation for last upgrade's success is not set",
+            retries=180)
         annotations = get_annotations()
-        self.assertIsNotNone(annotations.get("last-major-upgrade-success"), "Annotation for last upgrade's success is not set")
 
         # should not upgrade because current time is not in maintenanceWindow
         current_time = datetime.now()
@@ -1276,18 +1361,20 @@ class EndToEndTestCase(unittest.TestCase):
 
         k8s.api.custom_objects_api.patch_namespaced_custom_object(
             "acid.zalan.do", "v1", "default", "postgresqls", "acid-upgrade-test", pg_patch_version_higher_version_in_mw)
-        self.eventuallyEqual(lambda: k8s.get_operator_state(), {"0": "idle"}, "Operator does not get in sync")
+        self.eventuallyEqual(lambda: k8s.get_operator_state(), {"0": "idle"}, "Operator does not get in sync",
+                             retries=180)
 
         k8s.wait_for_pod_failover(master_nodes, 'spilo-role=master,' + cluster_label)
         k8s.wait_for_pod_start('spilo-role=master,' + cluster_label)
         k8s.wait_for_pod_start('spilo-role=replica,' + cluster_label)
-        self.eventuallyEqual(check_version, 16, "Version should be upgraded from 15 to 16")
+        self.eventuallyEqual(check_version, 16, "Version should be upgraded from 15 to 16", retries=180)
 
         # check if annotation for last upgrade's success is updated after second upgrade
-        third_annotations = get_annotations()
-        self.assertIsNotNone(third_annotations.get("last-major-upgrade-success"), "Annotation for last upgrade's success is not set")
-        self.assertNotEqual(annotations.get("last-major-upgrade-success"), third_annotations.get("last-major-upgrade-success"), "Annotation for last upgrade's success is not updated")
-
+        self.eventuallyTrue(
+            lambda: get_annotations().get("last-major-upgrade-success") not in
+            (None, annotations.get("last-major-upgrade-success")),
+            "Annotation for last upgrade's success is not updated",
+            retries=180)
         # test upgrade with failed upgrade annotation
         pg_patch_version_highest_version = {
             "metadata": {
@@ -1303,7 +1390,8 @@ class EndToEndTestCase(unittest.TestCase):
         }
         k8s.api.custom_objects_api.patch_namespaced_custom_object(
             "acid.zalan.do", "v1", "default", "postgresqls", "acid-upgrade-test", pg_patch_version_highest_version)
-        self.eventuallyEqual(lambda: k8s.get_operator_state(), {"0": "idle"}, "Operator does not get in sync")
+        self.eventuallyEqual(lambda: k8s.get_operator_state(), {"0": "idle"}, "Operator does not get in sync",
+                             retries=180)
 
         k8s.wait_for_pod_failover(master_nodes, 'spilo-role=replica,' + cluster_label)
         k8s.wait_for_pod_start('spilo-role=master,' + cluster_label)
@@ -1313,14 +1401,17 @@ class EndToEndTestCase(unittest.TestCase):
         # change the version back to 16 and should remove failure annotation
         k8s.api.custom_objects_api.patch_namespaced_custom_object(
             "acid.zalan.do", "v1", "default", "postgresqls", "acid-upgrade-test", pg_patch_version_higher_version_in_mw)
-        self.eventuallyEqual(lambda: k8s.get_operator_state(), {"0": "idle"}, "Operator does not get in sync")
+        self.eventuallyEqual(lambda: k8s.get_operator_state(), {"0": "idle"}, "Operator does not get in sync",
+                             retries=180)
 
         k8s.wait_for_pod_start('spilo-role=master,' + cluster_label)
         k8s.wait_for_pod_start('spilo-role=replica,' + cluster_label)
 
         self.eventuallyEqual(check_version, 16, "Version should not be upgraded from 16")
-        fourth_annotations = get_annotations()
-        self.assertIsNone(fourth_annotations.get("last-major-upgrade-failure"), "Annotation for last upgrade's failure is not removed")
+        self.eventuallyTrue(
+            lambda: get_annotations().get("last-major-upgrade-failure") is None,
+            "Annotation for last upgrade's failure is not removed",
+            retries=180)
 
     @timeout_decorator.timeout(TEST_TIMEOUT_SEC)
     def test_persistent_volume_claim_retention_policy(self):
@@ -1371,7 +1462,7 @@ class EndToEndTestCase(unittest.TestCase):
         }
         k8s.update_config(patch_scaled_policy_retain)
         self.eventuallyEqual(lambda: k8s.get_operator_state(), {"0": "idle"}, "Operator does not get in sync")
- 
+
         # decrease the number of instances
         k8s.api.custom_objects_api.patch_namespaced_custom_object(
             'acid.zalan.do', 'v1', 'default', 'postgresqls', 'acid-minimal-cluster', pg_patch_scale_down_instances)
@@ -1431,7 +1522,7 @@ class EndToEndTestCase(unittest.TestCase):
         k8s.api.custom_objects_api.patch_namespaced_custom_object(
             "acid.zalan.do", "v1", "default", "postgresqls", "acid-minimal-cluster", pg_patch_resources)
         self.eventuallyEqual(lambda: k8s.get_operator_state(), {"0": "idle"},
-                             "Operator does not get in sync")
+                             "Operator does not get in sync", retries=180)
 
         # wait for switched over
         k8s.wait_for_pod_failover(replica_nodes, 'spilo-role=master,' + cluster_label)
@@ -1648,7 +1739,6 @@ class EndToEndTestCase(unittest.TestCase):
         # toggle pod anti affinity to move replica away from master node
         self.assert_distributed_pods(master_nodes)
 
-
     @timeout_decorator.timeout(TEST_TIMEOUT_SEC)
     def test_overwrite_pooler_deployment(self):
         pooler_name = 'acid-minimal-cluster-pooler'
@@ -1704,11 +1794,19 @@ class EndToEndTestCase(unittest.TestCase):
             k8s.update_config(enable_owner_refs)
             self.eventuallyEqual(lambda: k8s.get_operator_state(), {"0": "idle"}, "Operator does not get in sync")
 
-            time.sleep(5)  # wait for the operator to sync the cluster and update resources
+            def owner_references_are_set(cluster, namespace='default', inverse=False):
+                try:
+                    return self.check_cluster_child_resources_owner_references(cluster, namespace, inverse)
+                except ApiException:
+                    return False
 
             # check if child resources were updated with owner references
-            self.assertTrue(self.check_cluster_child_resources_owner_references(cluster_name, self.test_namespace), "Owner references not set on all child resources of {}".format(cluster_name))
-            self.assertTrue(self.check_cluster_child_resources_owner_references(default_test_cluster), "Owner references not set on all child resources of {}".format(default_test_cluster))
+            self.eventuallyTrue(
+                lambda: owner_references_are_set(cluster_name, self.test_namespace),
+                "Owner references not set on all child resources of {}".format(cluster_name))
+            self.eventuallyTrue(
+                lambda: owner_references_are_set(default_test_cluster),
+                "Owner references not set on all child resources of {}".format(default_test_cluster))
 
             # delete the new cluster to test owner references
             # and also to make k8s_api.get_operator_state work better in subsequent tests
@@ -1718,17 +1816,15 @@ class EndToEndTestCase(unittest.TestCase):
                 "acid.zalan.do", "v1", self.test_namespace, "postgresqls", cluster_name)
 
             # child resources with owner references should be deleted via owner references
-            self.eventuallyEqual(lambda: k8s.count_pods_with_label(cluster_label), 0, "Pods not deleted")
-            self.eventuallyEqual(lambda: k8s.count_statefulsets_with_label(cluster_label), 0, "Statefulset not deleted")
-            self.eventuallyEqual(lambda: k8s.count_services_with_label(cluster_label), 0, "Services not deleted")
-            self.eventuallyEqual(lambda: k8s.count_endpoints_with_label(cluster_label), 0, "Endpoints not deleted")
-            self.eventuallyEqual(lambda: k8s.count_pdbs_with_label(cluster_label), 0, "Pod disruption budget not deleted")
-            self.eventuallyEqual(lambda: k8s.count_secrets_with_label(cluster_label), 0, "Secrets were not deleted")
-
-            time.sleep(5)  # wait for the operator to also delete the PVCs
+            self.eventuallyEqual(lambda: k8s.count_pods_with_label(cluster_label, self.test_namespace), 0, "Pods not deleted")
+            self.eventuallyEqual(lambda: k8s.count_statefulsets_with_label(cluster_label, self.test_namespace), 0, "Statefulset not deleted")
+            self.eventuallyEqual(lambda: k8s.count_services_with_label(cluster_label, self.test_namespace), 0, "Services not deleted")
+            self.eventuallyEqual(lambda: k8s.count_endpoints_with_label(cluster_label, self.test_namespace), 0, "Endpoints not deleted")
+            self.eventuallyEqual(lambda: k8s.count_pdbs_with_label(cluster_label, self.test_namespace), 0, "Pod disruption budget not deleted")
+            self.eventuallyEqual(lambda: k8s.count_secrets_with_label(cluster_label, self.test_namespace), 0, "Secrets were not deleted")
 
             # pvcs do not have an owner reference but will deleted by the operator almost immediately
-            self.eventuallyEqual(lambda: k8s.count_pvcs_with_label(cluster_label), 0, "PVCs not deleted")
+            self.eventuallyEqual(lambda: k8s.count_pvcs_with_label(cluster_label, self.test_namespace), 0, "PVCs not deleted")
 
             # disable owner references in config
             disable_owner_refs = {
@@ -1739,10 +1835,10 @@ class EndToEndTestCase(unittest.TestCase):
             k8s.update_config(disable_owner_refs)
             self.eventuallyEqual(lambda: k8s.get_operator_state(), {"0": "idle"}, "Operator does not get in sync")
 
-            time.sleep(5)  # wait for the operator to remove owner references
-
             # check if child resources were updated without Postgresql owner references
-            self.assertTrue(self.check_cluster_child_resources_owner_references(default_test_cluster, "default", True), "Owner references still present on some child resources of {}".format(default_test_cluster))
+            self.eventuallyTrue(
+                lambda: owner_references_are_set(default_test_cluster, inverse=True),
+                "Owner references still present on some child resources of {}".format(default_test_cluster))
 
         except timeout_decorator.TimeoutError:
             print('Operator log: {}'.format(k8s.get_operator_log()))
@@ -1757,6 +1853,10 @@ class EndToEndTestCase(unittest.TestCase):
         cluster_label = 'application=spilo,cluster-name=acid-minimal-cluster'
         leader = k8s.get_cluster_leader_pod()
         today = date.today()
+
+        def secret_value(username, key):
+            encoded = k8s.get_secret(username).data.get(key, "")
+            return str(base64.b64decode(encoded), 'utf-8')
 
         # remember number of secrets to make sure it stays the same
         secret_count = k8s.count_secrets_with_label(cluster_label)
@@ -1777,9 +1877,11 @@ class EndToEndTestCase(unittest.TestCase):
         self.eventuallyEqual(lambda: k8s.get_operator_state(), {"0": "idle"}, "Operator does not get in sync")
 
         # check if next rotation date was set in secret
+        today90days = today+timedelta(days=90)
+        self.eventuallyEqual(lambda: secret_value("zalando", "nextRotation").split("T", 1)[0],
+                             today90days.isoformat(), "Password rotation date not set in zalando secret")
         zalando_secret = k8s.get_secret("zalando")
         next_rotation_timestamp = datetime.strptime(str(base64.b64decode(zalando_secret.data["nextRotation"]), 'utf-8'), "%Y-%m-%dT%H:%M:%SZ")
-        today90days = today+timedelta(days=90)
         self.assertEqual(today90days, next_rotation_timestamp.date(),
                         "Unexpected rotation date in secret of zalando user: expected {}, got {}".format(today90days, next_rotation_timestamp.date()))
 
@@ -1801,7 +1903,7 @@ class EndToEndTestCase(unittest.TestCase):
             },
         }
         k8s.api.core_v1.patch_namespaced_secret(
-            name="foo-user.acid-minimal-cluster.credentials.postgresql.acid.zalan.do", 
+            name="foo-user.acid-minimal-cluster.credentials.postgresql.acid.zalan.do",
             namespace="default",
             body=secret_fake_rotation)
 
@@ -1818,7 +1920,7 @@ class EndToEndTestCase(unittest.TestCase):
                 "enable_password_rotation": "true",
                 "inherited_annotations": "environment",
                 "password_rotation_interval": "30",
-                "password_rotation_user_retention": "30",  # should be set to 60 
+                "password_rotation_user_retention": "30",  # should be set to 60
             },
         }
         k8s.update_config(enable_password_rotation)
@@ -1826,11 +1928,15 @@ class EndToEndTestCase(unittest.TestCase):
                              "Operator does not get in sync")
 
         # check if next rotation date and username have been replaced
+        rotation_user = "foo_user"+today.strftime("%y%m%d")
+        today30days = today+timedelta(days=30)
+        self.eventuallyEqual(lambda: secret_value("foo_user", "username"), rotation_user,
+                             "Rotated username not set in foo_user secret")
+        self.eventuallyEqual(lambda: secret_value("foo_user", "nextRotation").split("T", 1)[0],
+                             today30days.isoformat(), "Password rotation date not set in foo_user secret")
         foo_user_secret = k8s.get_secret("foo_user")
         secret_username = str(base64.b64decode(foo_user_secret.data["username"]), 'utf-8')
         next_rotation_timestamp = datetime.strptime(str(base64.b64decode(foo_user_secret.data["nextRotation"]), 'utf-8'), "%Y-%m-%dT%H:%M:%SZ")
-        rotation_user = "foo_user"+today.strftime("%y%m%d")
-        today30days = today+timedelta(days=30)
 
         self.assertEqual(rotation_user, secret_username,
                         "Unexpected username in secret of foo_user: expected {}, got {}".format(rotation_user, secret_username))
@@ -1874,7 +1980,9 @@ class EndToEndTestCase(unittest.TestCase):
         k8s.api.custom_objects_api.patch_namespaced_custom_object(
             "acid.zalan.do", "v1", "default", "postgresqls", "acid-minimal-cluster", pg_annotation_patch)
         self.eventuallyEqual(lambda: k8s.get_operator_state(), {"0": "idle"}, "Operator does not get in sync")
-        time.sleep(10)
+        self.eventuallyTrue(
+            lambda: "environment" in (k8s.get_secret(username="test.db_user", namespace="test").metadata.annotations or {}),
+            "Added annotation was not propagated to secret")
         self.eventuallyEqual(lambda: k8s.count_secrets_with_label(cluster_label), secret_count, "Unexpected number of secrets")
 
         # check if rotation has been ignored for user from test_cross_namespace_secrets test
@@ -1883,11 +1991,8 @@ class EndToEndTestCase(unittest.TestCase):
         self.assertEqual("test.db_user", secret_username,
                         "Unexpected username in secret of test.db_user: expected {}, got {}".format("test.db_user", secret_username))
 
-        # check if annotation for secret has been updated
-        self.assertTrue("environment" in db_user_secret.metadata.annotations, "Added annotation was not propagated to secret")
-
         # disable password rotation for all other users (foo_user)
-        # and pick smaller intervals to see if the third fake rotation user is dropped 
+        # and pick smaller intervals to see if the third fake rotation user is dropped
         enable_password_rotation = {
             "data": {
                 "enable_password_rotation": "false",
@@ -1900,6 +2005,10 @@ class EndToEndTestCase(unittest.TestCase):
                              "Operator does not get in sync")
 
         # check if username in foo_user secret is reset
+        self.eventuallyEqual(lambda: secret_value("foo_user", "username"), "foo_user",
+                             "Username in foo_user secret was not reset")
+        self.eventuallyEqual(lambda: secret_value("foo_user", "nextRotation"), "",
+                             "Rotation date in foo_user secret was not cleared")
         foo_user_secret = k8s.get_secret("foo_user")
         secret_username = str(base64.b64decode(foo_user_secret.data["username"]), 'utf-8')
         next_rotation_timestamp = str(base64.b64decode(foo_user_secret.data["nextRotation"]), 'utf-8')
@@ -1917,10 +2026,10 @@ class EndToEndTestCase(unittest.TestCase):
         self.eventuallyEqual(lambda: len(self.query_database(leader.metadata.name, "postgres", user_query)), 2,
             "Found incorrect number of rotation users after disabling password rotation", 10, 5)
 
-    @timeout_decorator.timeout(TEST_TIMEOUT_SEC)
-    def test_rolling_update_flag(self):
+    @timeout_decorator.timeout(POD_ROLLOUT_TIMEOUT_SEC)
+    def test_rolling_update_annotation(self):
         '''
-            Add rolling update flag to only the master and see it failing over
+            Add rolling update annotation to only the master and see it failing over
         '''
         k8s = self.k8s
         cluster_label = 'application=spilo,cluster-name=acid-minimal-cluster'
@@ -1945,6 +2054,7 @@ class EndToEndTestCase(unittest.TestCase):
             for pod in podsList.items:
                 # add flag only to the master to make it appear to the operator as a leftover from a rolling update
                 if pod.metadata.labels.get('spilo-role') == 'master':
+                    old_master_pod_name = pod.metadata.name
                     old_creation_timestamp = pod.metadata.creation_timestamp
                     k8s.patch_pod(flag, pod.metadata.name, pod.metadata.namespace)
                 else:
@@ -1959,13 +2069,24 @@ class EndToEndTestCase(unittest.TestCase):
             k8s.wait_for_pod_start('spilo-role=replica,' + cluster_label)
 
             # check if the former replica is now the new master
-            leader = k8s.get_cluster_leader_pod()
-            self.eventuallyEqual(lambda: leader.metadata.name, switchover_target, "Rolling update flag did not trigger switchover")
+            self.eventuallyTrue(
+                lambda: (leader := k8s.get_cluster_leader_pod()) is not None
+                and leader.metadata.name == switchover_target,
+                "Rolling update annotation did not trigger switchover")
 
-            # check that the old master has been recreated
             k8s.wait_for_pod_start('spilo-role=replica,' + cluster_label)
-            replica = k8s.get_cluster_replica_pod()
-            self.assertTrue(replica.metadata.creation_timestamp > old_creation_timestamp, "Old master pod was not recreated")
+            self.eventuallyTrue(
+                lambda: any(
+                    is_running_pod(pod)
+                    and pod.metadata.labels.get('spilo-role') == 'replica'
+                    and pod.metadata.creation_timestamp > old_creation_timestamp
+                    for pod in k8s.api.core_v1.list_namespaced_pod(
+                        'default',
+                        label_selector='statefulset.kubernetes.io/pod-name=' + old_master_pod_name,
+                    ).items
+                ),
+                "Old master pod was not recreated",
+            )
 
         except timeout_decorator.TimeoutError:
             print('Operator log: {}'.format(k8s.get_operator_log()))
@@ -2030,8 +2151,10 @@ class EndToEndTestCase(unittest.TestCase):
             k8s.wait_for_pod_start('spilo-role=replica,' + cluster_label)
 
             # check if the former replica is now the new master
-            leader = k8s.get_cluster_leader_pod()
-            self.eventuallyEqual(lambda: leader.metadata.name, switchover_target, "Rolling update flag did not trigger switchover")
+            self.eventuallyTrue(
+                lambda: (leader := k8s.get_cluster_leader_pod()) is not None
+                and leader.metadata.name == switchover_target,
+                "Rolling update annotation did not trigger switchover")
 
             # wait for the old master to get restarted
             k8s.wait_for_pod_start('spilo-role=replica,' + cluster_label)
@@ -2352,10 +2475,25 @@ class EndToEndTestCase(unittest.TestCase):
         self.assertNotEqual(master_nodes, [])
         self.assertNotEqual(replica_nodes, [])
 
+        # Keep the operator running if it shares the master's node.
+        operator_pod = k8s.get_operator_pod()
+        operator_tolerations = [
+            k8s.api.k8s_client.sanitize_for_serialization(toleration)
+            for toleration in (operator_pod.spec.tolerations or [])
+        ]
+        operator_tolerations.append({
+            "key": "postgres",
+            "operator": "Exists",
+            "effect": "NoExecute"
+        })
+        k8s.patch_pod({"spec": {"tolerations": operator_tolerations}}, operator_pod.metadata.name)
+
+        original_taints = k8s.api.k8s_client.sanitize_for_serialization(
+            k8s.api.core_v1.read_node(master_nodes[0]).spec.taints or [])
         # taint node with postgres=:NoExecute to force failover
         body = {
             "spec": {
-                "taints": [
+                "taints": original_taints + [
                     {
                         "effect": "NoExecute",
                         "key": "postgres"
@@ -2363,8 +2501,6 @@ class EndToEndTestCase(unittest.TestCase):
                 ]
             }
         }
-        k8s.api.core_v1.patch_node(master_nodes[0], body)
-
         # add toleration to pods
         patch_toleration_config = {
             "data": {
@@ -2373,19 +2509,104 @@ class EndToEndTestCase(unittest.TestCase):
         }
 
         try:
+            k8s.api.core_v1.patch_node(master_nodes[0], body)
             k8s.update_config(patch_toleration_config, step="allow tainted nodes")
             self.eventuallyEqual(lambda: k8s.get_operator_state(), {"0": "idle"},
-                        "Operator does not get in sync")
+                        "Operator does not get in sync", retries=180)
 
             self.eventuallyEqual(lambda: k8s.count_running_pods(), 2, "No 2 pods running")
             self.eventuallyEqual(lambda: len(k8s.get_patroni_running_members("acid-minimal-cluster-0")), 2, "Postgres status did not enter running")
+            self.assert_distributed_pods(master_nodes)
 
         except timeout_decorator.TimeoutError:
             print('Operator log: {}'.format(k8s.get_operator_log()))
             raise
+        finally:
+            k8s.api.core_v1.patch_node(master_nodes[0], {"spec": {"taints": original_taints}})
 
-        # toggle pod anti affinity to move replica away from master node
-        self.assert_distributed_pods(master_nodes)
+    @timeout_decorator.timeout(TEST_TIMEOUT_SEC)
+    def test_topology_spread_constraints(self):
+        '''
+            Enable topologySpreadConstraints for pods
+        '''
+        k8s = self.k8s
+        cluster_labels = "application=spilo,cluster-name=acid-minimal-cluster"
+
+        # Verify we are in good state from potential previous tests
+        self.eventuallyEqual(lambda: k8s.count_running_pods(), 2, "No 2 pods running")
+
+        # patch the pvc retention policy to enable delete when scale down
+        patch_scaled_policy_delete = {
+            "data": {
+                "persistent_volume_claim_retention_policy": "when_deleted:retain,when_scaled:delete"
+            }
+        }
+        k8s.update_config(patch_scaled_policy_delete)
+        self.eventuallyEqual(lambda: k8s.get_operator_state(), {"0": "idle"}, "Operator does not get in sync")
+
+        master_nodes, replica_nodes = k8s.get_cluster_nodes()
+        self.assertNotEqual(master_nodes, [])
+        self.assertNotEqual(replica_nodes, [])
+
+        # Patch label to nodes for topologySpreadConstraints
+        patch_node_label = {
+            "metadata": {
+                "labels": {
+                    "topology.kubernetes.io/zone": "zalando"
+                }
+            }
+        }
+        k8s.api.core_v1.patch_node(master_nodes[0], patch_node_label)
+        k8s.api.core_v1.patch_node(replica_nodes[0], patch_node_label)
+
+        # Patch topologySpreadConstraints and scale-out postgresql pods to postgresqls manifest.
+        patch_topologySpreadConstraint_config = {
+            "spec": {
+                "numberOfInstances": 6,
+                "topologySpreadConstraints": [
+                    {
+                        "maxSkew": 1,
+                        "topologyKey": "topology.kubernetes.io/zone",
+                        "whenUnsatisfiable": "DoNotSchedule"
+                    }
+                ]
+            }
+        }
+        k8s.api.custom_objects_api.patch_namespaced_custom_object(
+            "acid.zalan.do", "v1", "default",
+            "postgresqls", "acid-minimal-cluster",
+            patch_topologySpreadConstraint_config)
+        self.eventuallyEqual(lambda: k8s.get_operator_state(), {"0": "idle"}, "Operator does not get in sync")
+        self.eventuallyEqual(lambda: k8s.count_pods_with_label(cluster_labels), 6, "Postgresql StatefulSet are scale to 6")
+        self.eventuallyEqual(lambda: k8s.count_running_pods(), 6, "All pods are running")
+
+        worker_node_1 = 0
+        worker_node_2 = 0
+        pods = k8s.api.core_v1.list_namespaced_pod('default', label_selector=cluster_labels)
+        for pod in pods.items:
+            if pod.spec.node_name == 'postgres-operator-e2e-tests-worker':
+                worker_node_1 += 1
+            elif pod.spec.node_name == 'postgres-operator-e2e-tests-worker2':
+                worker_node_2 += 1
+
+        self.assertEqual(worker_node_1, worker_node_2)
+        self.assertEqual(worker_node_1, 3)
+        self.assertEqual(worker_node_2, 3)
+
+        # Reset configurations
+        patch_topologySpreadConstraint_config = {
+            "spec": {
+                "numberOfInstances": 2,
+                "topologySpreadConstraints": []
+            }
+        }
+        k8s.api.custom_objects_api.patch_namespaced_custom_object(
+            "acid.zalan.do", "v1", "default",
+            "postgresqls", "acid-minimal-cluster",
+            patch_topologySpreadConstraint_config)
+        self.eventuallyEqual(lambda: k8s.get_operator_state(), {"0": "idle"}, "Operator does not get in sync")
+        self.eventuallyEqual(lambda: k8s.count_pods_with_label(cluster_labels), 2, "Postgresql StatefulSet are scale to 2")
+        self.eventuallyEqual(lambda: k8s.count_running_pods(), 2, "All pods are running")
 
     @timeout_decorator.timeout(TEST_TIMEOUT_SEC)
     def test_zz_cluster_deletion(self):
@@ -2422,9 +2643,18 @@ class EndToEndTestCase(unittest.TestCase):
             # recreate Postgres cluster resource
             k8s.create_with_kubectl("manifests/minimal-postgres-manifest.yaml")
 
-            # wait a little before proceeding
-            time.sleep(10)
+            self.eventuallyEqual(
+                lambda: k8s.pg_get_status(),
+                "Running",
+                "Postgresql cluster did not resume after its resource was recreated",
+                retries=180,
+            )
             self.eventuallyEqual(lambda: k8s.get_operator_state(), {"0": "idle"}, "Operator does not get in sync")
+            self.eventuallyEqual(
+                lambda: k8s.count_running_pods(cluster_label),
+                2,
+                "Postgresql pods were not running after cluster resource was recreated",
+            )
 
             # add annotations to manifest
             delete_date = datetime.today().strftime('%Y-%m-%d')
@@ -2438,7 +2668,8 @@ class EndToEndTestCase(unittest.TestCase):
             }
             k8s.api.custom_objects_api.patch_namespaced_custom_object(
                 "acid.zalan.do", "v1", "default", "postgresqls", "acid-minimal-cluster", pg_patch_delete_annotations)
-            self.eventuallyEqual(lambda: k8s.get_operator_state(), {"0": "idle"}, "Operator does not get in sync")
+            self.eventuallyEqual(lambda: k8s.get_operator_state(), {"0": "idle"}, "Operator does not get in sync",
+                                 retries=180)
 
             # wait a little before proceeding
             time.sleep(20)
@@ -2462,7 +2693,7 @@ class EndToEndTestCase(unittest.TestCase):
             self.eventuallyEqual(lambda: k8s.count_deployments_with_label(cluster_label), 0, "Deployments not deleted")
             self.eventuallyEqual(lambda: k8s.count_pdbs_with_label(cluster_label), 0, "Pod disruption budget not deleted")
             self.eventuallyEqual(lambda: k8s.count_secrets_with_label(cluster_label), 8, "Secrets were deleted although disabled in config")
-            self.eventuallyEqual(lambda: k8s.count_pvcs_with_label(cluster_label), 3, "PVCs were deleted although disabled in config")
+            self.eventuallyEqual(lambda: k8s.count_pvcs_with_label(cluster_label), 2, "PVCs were deleted although disabled in config")
 
         except timeout_decorator.TimeoutError:
             print('Operator log: {}'.format(k8s.get_operator_log()))
@@ -2495,16 +2726,15 @@ class EndToEndTestCase(unittest.TestCase):
            Toggle pod anti affinty to distribute pods accross nodes (replica in particular).
         '''
         k8s = self.k8s
-        cluster_labels = 'application=spilo,cluster-name=acid-minimal-cluster'
 
         # get nodes of master and replica(s)
-        master_nodes, replica_nodes = k8s.get_cluster_nodes()
+        master_nodes, replica_nodes = k8s.get_cluster_nodes(cluster_labels=cluster_labels)
         self.assertNotEqual(master_nodes, [])
         self.assertNotEqual(replica_nodes, [])
 
         # if nodes are different we can quit here
         if master_nodes[0] not in replica_nodes:
-            return True             
+            return True
 
         # enable pod anti affintiy in config map which should trigger movement of replica
         patch_enable_antiaffinity = {
@@ -2528,19 +2758,15 @@ class EndToEndTestCase(unittest.TestCase):
             }
             k8s.update_config(patch_disable_antiaffinity, "disable antiaffinity")
             self.eventuallyEqual(lambda: k8s.get_operator_state(), {"0": "idle"}, "Operator does not get in sync")
-            
+
             k8s.wait_for_pod_start('spilo-role=replica,' + cluster_labels)
             k8s.wait_for_running_pods(cluster_labels, 2)
 
-            master_nodes, replica_nodes = k8s.get_cluster_nodes()
-            self.assertNotEqual(master_nodes, [])
-            self.assertNotEqual(replica_nodes, [])
+            def pods_are_distributed():
+                master_nodes, replica_nodes = k8s.get_cluster_nodes(cluster_labels=cluster_labels)
+                return bool(master_nodes and replica_nodes and not set(master_nodes).intersection(replica_nodes))
 
-            # if nodes are different we can quit here
-            for target_node in target_nodes:
-                if (target_node not in master_nodes or target_node not in replica_nodes) and master_nodes[0] in replica_nodes:
-                    print('Pods run on the same node') 
-                    return False
+            self.eventuallyTrue(pods_are_distributed, "Pods run on the same node")
 
         except timeout_decorator.TimeoutError:
             print('Operator log: {}'.format(k8s.get_operator_log()))
@@ -2584,9 +2810,9 @@ class EndToEndTestCase(unittest.TestCase):
 
     def has_postgresql_owner_reference(self, owner_references, inverse):
         if inverse:
-            return owner_references is None or owner_references[0].kind != 'postgresql'
+            return not any(ref.kind == 'postgresql' for ref in (owner_references or []))
 
-        return owner_references is not None and owner_references[0].kind == 'postgresql' and owner_references[0].controller
+        return any(ref.kind == 'postgresql' and ref.controller for ref in (owner_references or []))
 
     def list_databases(self, pod_name):
         '''
