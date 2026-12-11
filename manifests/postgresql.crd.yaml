@@ -2190,6 +2190,12 @@ spec:
               masterPoolerNodePort:
                 format: int32
                 type: integer
+              masterPoolerServiceAnnotations:
+                additionalProperties:
+                  type: string
+                description: MasterPoolerServiceAnnotations takes precedence over other
+                  annotations for master pooler service if not empty
+                type: object
               masterServiceAnnotations:
                 additionalProperties:
                   type: string
