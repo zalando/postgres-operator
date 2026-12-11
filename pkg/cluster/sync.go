@@ -980,6 +980,10 @@ func (c *Cluster) checkAndSetGlobalPostgreSQLConfiguration(pod *v1.Pod, effectiv
 
 	effectiveFailsafe := effectivePatroniConfig.FailsafeMode
 
+	if !reflect.DeepEqual(desiredPatroniConfig.IgnoreSlots, effectivePatroniConfig.IgnoreSlots) {
+		configToSet["ignore_slots"] = desiredPatroniConfig.IgnoreSlots
+	}
+
 	if desiredFailsafe != nil {
 		if effectiveFailsafe == nil || *desiredFailsafe != *effectiveFailsafe {
 			configToSet["failsafe_mode"] = *desiredFailsafe
