@@ -411,7 +411,17 @@ explanation of `ttl` and `loop_wait` parameters.
   This feature is included since Patroni 3.0.0. Hence, check the container
   image in use if this feature is included in the used Patroni version. The
   default is set to `false`. Optional. 
-  
+
+
+* **ignore_slots**
+  A list of sets of replication slot properties for which Patroni should
+  ignore matching slots. A slot is ignored if it matches all properties
+  specified in an entry. Supported properties are `name`, `type`, `database`
+  and `plugin`. The `type` can be `physical` or `logical`. For logical slots,
+  `database` and/or `plugin` may also be specified. This is useful when some
+  replication slots are managed outside of Patroni. Optional.
+
+
 ## Postgres container resources
 
 Those parameters define [CPU and memory requests and limits](https://kubernetes.io/docs/concepts/configuration/manage-compute-resources-container/)
