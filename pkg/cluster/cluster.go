@@ -96,6 +96,8 @@ type Cluster struct {
 	podEventsQueue   *cache.FIFO
 	replicationSlots map[string]interface{}
 
+	irsaAdmissionFailures sync.Map
+
 	teamsAPIClient      teams.Interface
 	oauthTokenGetter    OAuthTokenGetter
 	KubeClient          k8sutil.KubernetesClient // TODO: move clients to the better place?
@@ -364,6 +366,9 @@ func (c *Cluster) Create() (err error) {
 
 	if c.Statefulset != nil {
 		return fmt.Errorf("statefulset already exists in the cluster")
+	}
+	if err = c.syncPodServiceAccount(); err != nil {
+		return fmt.Errorf("could not sync pod service account: %v", err)
 	}
 	ss, err = c.createStatefulSet()
 	if err != nil {
@@ -1131,8 +1136,8 @@ func (c *Cluster) Update(oldSpec, newSpec *acidv1.Postgresql) error {
 
 	// Pod service account (IRSA annotation sync)
 	if err := c.syncPodServiceAccount(); err != nil {
-		c.logger.Errorf("could not sync pod service account: %v", err)
 		updateFailed = true
+		return fmt.Errorf("could not sync pod service account: %v", err)
 	}
 
 	// Statefulset

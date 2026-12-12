@@ -24,7 +24,9 @@ import (
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/record"
 )
 
@@ -88,79 +90,218 @@ var cl = New(
 )
 
 func TestCreate(t *testing.T) {
-	clientSet := fake.NewSimpleClientset()
-	acidClientSet := fakeacidv1.NewSimpleClientset()
-	clusterName := "cluster-with-finalizer"
-	clusterNamespace := "test"
-
-	client := k8sutil.KubernetesClient{
-		DeploymentsGetter:            clientSet.AppsV1(),
-		ConfigMapsGetter:             clientSet.CoreV1(),
-		CronJobsGetter:               clientSet.BatchV1(),
-		EndpointsGetter:              clientSet.CoreV1(),
-		PersistentVolumeClaimsGetter: clientSet.CoreV1(),
-		PodDisruptionBudgetsGetter:   clientSet.PolicyV1(),
-		PodsGetter:                   clientSet.CoreV1(),
-		PostgresqlsGetter:            acidClientSet.AcidV1(),
-		ServicesGetter:               clientSet.CoreV1(),
-		SecretsGetter:                clientSet.CoreV1(),
-		StatefulSetsGetter:           clientSet.AppsV1(),
-	}
-
-	pg := acidv1.Postgresql{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      clusterName,
-			Namespace: clusterNamespace,
-		},
-		Spec: acidv1.PostgresSpec{
-			EnableLogicalBackup: true,
-			Volume: acidv1.Volume{
-				Size: "1Gi",
-			},
-		},
-	}
-
-	pod := v1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      fmt.Sprintf("%s-0", clusterName),
-			Namespace: clusterNamespace,
-			Labels: map[string]string{
-				"application":  "spilo",
-				"cluster-name": clusterName,
-				"spilo-role":   "master",
-			},
-		},
-	}
-
-	// manually create resources which must be found by further API calls and are not created by cluster.Create()
-	client.Postgresqls(clusterNamespace).Create(context.TODO(), &pg, metav1.CreateOptions{})
-	client.Pods(clusterNamespace).Create(context.TODO(), &pod, metav1.CreateOptions{})
-
-	var cluster = New(
-		Config{
-			OpConfig: config.Config{
-				PodManagementPolicy:     "ordered_ready",
-				PodTerminateGracePeriod: &metav1.Duration{Duration: 600 * time.Second},
-				Resources: config.Resources{
-					ClusterLabels:         map[string]string{"application": "spilo"},
-					ClusterNameLabel:      "cluster-name",
-					DefaultCPURequest:     "300m",
-					DefaultCPULimit:       "300m",
-					DefaultMemoryRequest:  "300Mi",
-					DefaultMemoryLimit:    "300Mi",
-					PodRoleLabel:          "spilo-role",
-					ResourceCheckInterval: &metav1.Duration{Duration: 3 * time.Second},
-					ResourceCheckTimeout:  &metav1.Duration{Duration: 10 * time.Minute},
+	const roleARN = "arn:aws:iam::123456789012:role/postgres"
+	for _, tt := range []struct {
+		name        string
+		roleARN     string
+		annotations map[string]string
+		updateFails bool
+	}{
+		{name: "without IRSA", annotations: map[string]string{"example.com/owner": "team"}},
+		{name: "missing IRSA annotation", roleARN: roleARN, annotations: map[string]string{"example.com/owner": "team"}},
+		{name: "nil annotations", roleARN: roleARN},
+		{name: "matching IRSA annotation", roleARN: roleARN, annotations: map[string]string{constants.IRSAAnnotation: roleARN, "example.com/owner": "team"}},
+		{name: "different IRSA annotation", roleARN: roleARN, annotations: map[string]string{constants.IRSAAnnotation: "old-role", "example.com/owner": "team"}},
+		{name: "remove IRSA annotation", annotations: map[string]string{constants.IRSAAnnotation: roleARN, "example.com/owner": "team"}},
+		{name: "IRSA annotation update fails", roleARN: roleARN, annotations: map[string]string{"example.com/owner": "team"}, updateFails: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			const serviceAccountName = "postgres-pod"
+			clientSet := fake.NewSimpleClientset(&v1.ServiceAccount{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        serviceAccountName,
+					Namespace:   "test",
+					Annotations: tt.annotations,
 				},
-				EnableFinalizers: util.True(),
-			},
-		}, client, pg, logger, eventRecorder)
+			})
+			statefulSetCreated := false
+			clientSet.PrependReactor("create", "statefulsets", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				statefulSetCreated = true
+				object, err := clientSet.Tracker().Get(v1.SchemeGroupVersion.WithResource("serviceaccounts"), "test", serviceAccountName)
+				if !assert.NoError(t, err) {
+					return true, nil, err
+				}
+				serviceAccount := object.(*v1.ServiceAccount)
+				assert.Equal(t, tt.roleARN, serviceAccount.Annotations[constants.IRSAAnnotation])
+				assert.Equal(t, tt.annotations["example.com/owner"], serviceAccount.Annotations["example.com/owner"])
+				return false, nil, nil
+			})
+			if tt.updateFails {
+				clientSet.PrependReactor("update", "serviceaccounts", func(action k8stesting.Action) (bool, runtime.Object, error) {
+					return true, nil, fmt.Errorf("service account update denied")
+				})
+			}
+			acidClientSet := fakeacidv1.NewSimpleClientset()
+			clusterName := "cluster-with-finalizer"
+			clusterNamespace := "test"
 
-	err := cluster.Create()
-	assert.NoError(t, err)
+			client := k8sutil.KubernetesClient{
+				DeploymentsGetter:            clientSet.AppsV1(),
+				ConfigMapsGetter:             clientSet.CoreV1(),
+				CronJobsGetter:               clientSet.BatchV1(),
+				EndpointsGetter:              clientSet.CoreV1(),
+				PersistentVolumeClaimsGetter: clientSet.CoreV1(),
+				PodDisruptionBudgetsGetter:   clientSet.PolicyV1(),
+				PodsGetter:                   clientSet.CoreV1(),
+				PostgresqlsGetter:            acidClientSet.AcidV1(),
+				ServicesGetter:               clientSet.CoreV1(),
+				ServiceAccountsGetter:        clientSet.CoreV1(),
+				SecretsGetter:                clientSet.CoreV1(),
+				StatefulSetsGetter:           clientSet.AppsV1(),
+			}
 
-	if !cluster.hasFinalizer() {
-		t.Errorf("%s - expected finalizer not found on cluster", t.Name())
+			pg := acidv1.Postgresql{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      clusterName,
+					Namespace: clusterNamespace,
+				},
+				Spec: acidv1.PostgresSpec{
+					EnableLogicalBackup: true,
+					Volume: acidv1.Volume{
+						Size: "1Gi",
+					},
+				},
+			}
+
+			pod := v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      fmt.Sprintf("%s-0", clusterName),
+					Namespace: clusterNamespace,
+					Labels: map[string]string{
+						"application":  "spilo",
+						"cluster-name": clusterName,
+						"spilo-role":   "master",
+					},
+				},
+			}
+
+			// manually create resources which must be found by further API calls and are not created by cluster.Create()
+			client.Postgresqls(clusterNamespace).Create(context.TODO(), &pg, metav1.CreateOptions{})
+			client.Pods(clusterNamespace).Create(context.TODO(), &pod, metav1.CreateOptions{})
+
+			var cluster = New(
+				Config{
+					OpConfig: config.Config{
+						PodManagementPolicy:     "ordered_ready",
+						PodTerminateGracePeriod: &metav1.Duration{Duration: 600 * time.Second},
+						PodServiceAccountName:   serviceAccountName,
+						IRSARoleARN:             tt.roleARN,
+						Resources: config.Resources{
+							ClusterLabels:         map[string]string{"application": "spilo"},
+							ClusterNameLabel:      "cluster-name",
+							DefaultCPURequest:     "300m",
+							DefaultCPULimit:       "300m",
+							DefaultMemoryRequest:  "300Mi",
+							DefaultMemoryLimit:    "300Mi",
+							PodRoleLabel:          "spilo-role",
+							ResourceCheckInterval: &metav1.Duration{Duration: 3 * time.Second},
+							ResourceCheckTimeout:  &metav1.Duration{Duration: 10 * time.Minute},
+						},
+						EnableFinalizers: util.True(),
+					},
+				}, client, pg, logger, record.NewFakeRecorder(7))
+
+			err := cluster.Create()
+			if tt.updateFails {
+				assert.EqualError(t, err, "could not sync pod service account: could not update pod service account \"postgres-pod\": service account update denied")
+				assert.False(t, statefulSetCreated)
+				assert.Nil(t, cluster.Statefulset)
+				assert.Equal(t, acidv1.ClusterStatusAddFailed, cluster.Status.PostgresClusterStatus)
+				return
+			}
+			assert.NoError(t, err)
+			assert.True(t, statefulSetCreated)
+
+			if !cluster.hasFinalizer() {
+				t.Errorf("%s - expected finalizer not found on cluster", t.Name())
+			}
+		})
+	}
+}
+
+func TestReconcileServiceAccountFailure(t *testing.T) {
+	for _, operation := range []string{"sync", "update"} {
+		for _, statefulSetExists := range []bool{false, true} {
+			for _, failedVerb := range []string{"get", "update"} {
+				t.Run(fmt.Sprintf("%s/statefulsetExists=%t/%s", operation, statefulSetExists, failedVerb), func(t *testing.T) {
+					const namespace = "test"
+					const serviceAccountName = "postgres-pod"
+					pg := acidv1.Postgresql{
+						ObjectMeta: metav1.ObjectMeta{Name: "acid-test", Namespace: namespace},
+						Spec:       acidv1.PostgresSpec{Volume: acidv1.Volume{Size: "1Gi"}},
+					}
+					clientSet := fake.NewSimpleClientset(&v1.ServiceAccount{
+						ObjectMeta: metav1.ObjectMeta{
+							Name: serviceAccountName, Namespace: namespace,
+							Annotations: map[string]string{constants.IRSAAnnotation: "old-role"},
+						},
+					})
+					acidClientSet := fakeacidv1.NewSimpleClientset(&pg)
+					client := k8sutil.KubernetesClient{
+						DeploymentsGetter:            clientSet.AppsV1(),
+						ConfigMapsGetter:             clientSet.CoreV1(),
+						CronJobsGetter:               clientSet.BatchV1(),
+						EndpointsGetter:              clientSet.CoreV1(),
+						PersistentVolumeClaimsGetter: clientSet.CoreV1(),
+						PodDisruptionBudgetsGetter:   clientSet.PolicyV1(),
+						PodsGetter:                   clientSet.CoreV1(),
+						PostgresqlsGetter:            acidClientSet.AcidV1(),
+						ServicesGetter:               clientSet.CoreV1(),
+						ServiceAccountsGetter:        clientSet.CoreV1(),
+						SecretsGetter:                clientSet.CoreV1(),
+						StatefulSetsGetter:           clientSet.AppsV1(),
+					}
+					cluster := New(Config{OpConfig: config.Config{
+						PodManagementPolicy:   "ordered_ready",
+						PodServiceAccountName: serviceAccountName,
+						IRSARoleARN:           "arn:aws:iam::123456789012:role/postgres",
+						Resources: config.Resources{
+							ClusterLabels:        map[string]string{"application": "spilo"},
+							ClusterNameLabel:     "cluster-name",
+							DefaultCPURequest:    "300m",
+							DefaultCPULimit:      "300m",
+							DefaultMemoryRequest: "300Mi",
+							DefaultMemoryLimit:   "300Mi",
+							PodRoleLabel:         "spilo-role",
+						},
+					}}, client, pg, logger, record.NewFakeRecorder(100))
+					if statefulSetExists {
+						statefulSet, err := cluster.generateStatefulSet(&pg.Spec)
+						if !assert.NoError(t, err) {
+							return
+						}
+						if !assert.NoError(t, clientSet.Tracker().Add(statefulSet)) {
+							return
+						}
+						cluster.Statefulset = statefulSet
+					}
+					serviceAccountFailed := false
+					clientSet.PrependReactor(failedVerb, "serviceaccounts", func(action k8stesting.Action) (bool, runtime.Object, error) {
+						serviceAccountFailed = true
+						return true, nil, fmt.Errorf("service account %s denied", failedVerb)
+					})
+					newSpec := pg.DeepCopy()
+					newSpec.Spec.Env = []v1.EnvVar{{Name: "CHANGED", Value: "true"}}
+					var err error
+					if operation == "sync" {
+						err = cluster.Sync(newSpec)
+						assert.Equal(t, acidv1.ClusterStatusSyncFailed, cluster.Status.PostgresClusterStatus)
+					} else {
+						err = cluster.Update(pg.DeepCopy(), newSpec)
+						assert.Equal(t, acidv1.ClusterStatusUpdateFailed, cluster.Status.PostgresClusterStatus)
+					}
+					assert.ErrorContains(t, err, "could not sync pod service account")
+					assert.ErrorContains(t, err, fmt.Sprintf("service account %s denied", failedVerb))
+					assert.True(t, serviceAccountFailed)
+					for _, action := range clientSet.Actions() {
+						assert.NotEqual(t, "statefulsets", action.GetResource().Resource, "StatefulSet sync must not be reached")
+						if action.GetResource().Resource == "pods" {
+							assert.Equal(t, "list", action.GetVerb(), "pods must not be mutated or rotated")
+						}
+					}
+				})
+			}
+		}
 	}
 }
 
@@ -226,6 +367,94 @@ func TestStatefulSetUpdateWithEnv(t *testing.T) {
 
 	if reflect.DeepEqual(oldSS, newSS) {
 		t.Errorf("in %s StatefulSet's must be not equal", t.Name())
+	}
+}
+
+func TestStatefulSetIRSATemplate(t *testing.T) {
+	const oldRole = "arn:aws:iam::123456789012:role/old"
+	const newRole = "arn:aws:iam::123456789012:role/new"
+	for _, tt := range []struct {
+		name            string
+		oldRole         string
+		newRole         string
+		customRole      string
+		annotationsOnly bool
+		needsRoll       bool
+	}{
+		{name: "IRSA disabled"},
+		{name: "enable IRSA", newRole: newRole, needsRoll: true},
+		{name: "disable IRSA", oldRole: oldRole, needsRoll: true},
+		{name: "unchanged role", oldRole: oldRole, newRole: oldRole},
+		{name: "role to role", oldRole: oldRole, newRole: newRole},
+		{name: "role to role with custom env", oldRole: oldRole, newRole: newRole, customRole: "custom-role"},
+		{name: "ordinary annotation change", oldRole: oldRole, newRole: oldRole, annotationsOnly: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			pg := acidv1.Postgresql{
+				ObjectMeta: metav1.ObjectMeta{Name: "acid-irsa", Namespace: "test"},
+				Spec:       acidv1.PostgresSpec{Volume: acidv1.Volume{Size: "1Gi"}},
+			}
+			if tt.customRole != "" {
+				pg.Spec.Env = []v1.EnvVar{{Name: "AWS_ROLE_ARN", Value: tt.customRole}}
+			}
+			cluster := New(Config{OpConfig: config.Config{
+				PodManagementPolicy: "ordered_ready",
+				IRSARoleARN:         tt.oldRole,
+				Resources: config.Resources{
+					DefaultCPURequest:    "300m",
+					DefaultCPULimit:      "300m",
+					DefaultMemoryRequest: "300Mi",
+					DefaultMemoryLimit:   "300Mi",
+				},
+			}}, k8sutil.NewMockKubernetesClient(), pg, logger, record.NewFakeRecorder(1))
+			oldStatefulSet, err := cluster.generateStatefulSet(&pg.Spec)
+			if tt.customRole != "" && tt.oldRole != "" && tt.customRole != tt.oldRole {
+				assert.ErrorContains(t, err, "AWS_ROLE_ARN override conflicts with operator-managed IRSA")
+				return
+			}
+			if !assert.NoError(t, err) {
+				return
+			}
+			cluster.Statefulset = oldStatefulSet
+			cluster.OpConfig.IRSARoleARN = tt.newRole
+			newSpec := pg.Spec.DeepCopy()
+			if tt.annotationsOnly {
+				newSpec.PodAnnotations = map[string]string{"example.com/owner": "team"}
+			}
+			newStatefulSet, err := cluster.generateStatefulSet(newSpec)
+			if !assert.NoError(t, err) {
+				return
+			}
+			env := make(map[string]string)
+			for _, container := range newStatefulSet.Spec.Template.Spec.Containers {
+				if container.Name == constants.PostgresContainerName {
+					for _, variable := range container.Env {
+						env[variable.Name] = variable.Value
+					}
+				}
+			}
+			if tt.customRole == "" {
+				assert.NotContains(t, env, "AWS_ROLE_ARN")
+			} else {
+				assert.Equal(t, tt.customRole, env["AWS_ROLE_ARN"])
+			}
+			assert.NotContains(t, env, "AWS_WEB_IDENTITY_TOKEN_FILE")
+			for _, volume := range newStatefulSet.Spec.Template.Spec.Volumes {
+				assert.NotEqual(t, "aws-iam-token", volume.Name)
+			}
+			assert.NotContains(t, newStatefulSet.Spec.Template.Annotations, "postgres-operator.acid.zalan.do/irsa-role-arn")
+			if tt.newRole == "" {
+				assert.NotContains(t, env, "SPILO_PROVIDER")
+			} else {
+				assert.Equal(t, "aws", env["SPILO_PROVIDER"])
+			}
+			if tt.oldRole != "" && tt.newRole != "" {
+				assert.Equal(t, oldStatefulSet.Spec.Template.Spec.Containers, newStatefulSet.Spec.Template.Spec.Containers)
+			}
+			comparison := cluster.compareStatefulSetWith(newStatefulSet)
+			assert.Equal(t, tt.needsRoll, comparison.rollingUpdate)
+			assert.Equal(t, !tt.needsRoll && !tt.annotationsOnly, comparison.match)
+		})
 	}
 }
 

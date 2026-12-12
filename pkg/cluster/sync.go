@@ -100,7 +100,8 @@ func (c *Cluster) Sync(newSpec *acidv1.Postgresql) error {
 	}
 
 	if err = c.syncPodServiceAccount(); err != nil {
-		c.logger.Errorf("could not sync pod service account: %v", err)
+		err = fmt.Errorf("could not sync pod service account: %v", err)
+		return err
 	}
 
 	if err = c.syncStatefulSet(); err != nil {
@@ -564,7 +565,11 @@ func (c *Cluster) syncStatefulSet() error {
 
 	pods, err := c.listPods()
 	if err != nil {
-		c.logger.Warnf("could not list pods of the statefulset: %v", err)
+		return fmt.Errorf("could not list pods of the statefulset: %w", err)
+	}
+	irsaPods, err := c.podsRequiringIRSARotation(pods)
+	if err != nil {
+		return fmt.Errorf("could not reconcile admitted pod IRSA configuration: %w", err)
 	}
 
 	// NB: Be careful to consider the codepath that acts on podsRollingUpdateRequired before returning early.
@@ -734,6 +739,28 @@ func (c *Cluster) syncStatefulSet() error {
 			}
 		}
 	}
+
+	queued := make(map[spec.NamespacedName]bool)
+	for _, pod := range podsToRecreate {
+		queued[util.NameFromMeta(pod.ObjectMeta)] = true
+	}
+	for _, pod := range irsaPods {
+		podName := util.NameFromMeta(pod.ObjectMeta)
+		if !queued[podName] {
+			if err := c.markRollingUpdateForPod(&pod, "admitted IRSA role or token injection does not match the expected configuration"); err != nil {
+				return err
+			}
+			podsToRecreate = append(podsToRecreate, pod)
+			queued[podName] = true
+		}
+	}
+	readyCandidates := make([]spec.NamespacedName, 0, len(switchoverCandidates))
+	for _, candidate := range switchoverCandidates {
+		if !queued[candidate] {
+			readyCandidates = append(readyCandidates, candidate)
+		}
+	}
+	switchoverCandidates = readyCandidates
 
 	// apply PostgreSQL parameters that can only be set via the Patroni API.
 	// it is important to do it after the statefulset pods are there, but before the rolling update
@@ -1935,8 +1962,8 @@ func (c *Cluster) logIRSAMigrationProgress() {
 	}
 
 	if remaining > 0 {
-		c.logger.Infof("IRSA migration in progress: %d/%d pods still carry kube2iam annotation, will be removed on next rotation", remaining, total)
+		c.logger.Infof("IRSA migration: %d/%d observed pods still carry the kube2iam annotation; pod rotation and IRSA token injection have not been verified", remaining, total)
 	} else {
-		c.logger.Infof("IRSA migration complete: all %d pods have rotated, kube2iam annotation fully drained", total)
+		c.logger.Infof("IRSA migration: none of %d observed pods carry the kube2iam annotation; pod rotation and IRSA token injection have not been verified", total)
 	}
 }

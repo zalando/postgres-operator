@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/golang/mock/gomock"
+	"github.com/stretchr/testify/assert"
 	"github.com/zalando/postgres-operator/v2/mocks"
 	acidv1 "github.com/zalando/postgres-operator/v2/pkg/apis/acid.zalan.do/v1"
 	"github.com/zalando/postgres-operator/v2/pkg/spec"
@@ -23,6 +25,280 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/record"
 )
+
+func setTestPodIRSA(pod *v1.Pod, roleARN string) {
+	pod.Spec.Volumes = nil
+	if roleARN != "" {
+		pod.Spec.Volumes = []v1.Volume{{
+			Name: "aws-iam-token",
+			VolumeSource: v1.VolumeSource{Projected: &v1.ProjectedVolumeSource{
+				Sources: []v1.VolumeProjection{{ServiceAccountToken: &v1.ServiceAccountTokenProjection{
+					Audience: "sts.amazonaws.com", Path: "token",
+				}}},
+			}},
+		}}
+	}
+	for _, containers := range [][]v1.Container{pod.Spec.InitContainers, pod.Spec.Containers} {
+		for index := range containers {
+			container := &containers[index]
+			env := make([]v1.EnvVar, 0)
+			for _, variable := range container.Env {
+				if variable.Name != "AWS_ROLE_ARN" && variable.Name != "AWS_WEB_IDENTITY_TOKEN_FILE" {
+					env = append(env, variable)
+				}
+			}
+			container.Env = env
+			container.VolumeMounts = nil
+			if roleARN != "" {
+				container.Env = append(container.Env,
+					v1.EnvVar{Name: "AWS_ROLE_ARN", Value: roleARN},
+					v1.EnvVar{Name: "AWS_WEB_IDENTITY_TOKEN_FILE", Value: "/var/run/secrets/eks.amazonaws.com/serviceaccount/token"})
+				container.VolumeMounts = []v1.VolumeMount{{Name: "aws-iam-token", MountPath: "/var/run/secrets/eks.amazonaws.com/serviceaccount"}}
+			}
+		}
+	}
+}
+
+func TestPodIRSARoleMismatch(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		role       string
+		containers []v1.Container
+		init       []v1.Container
+		skip       string
+		want       bool
+	}{
+		{name: "enable", role: "new", containers: []v1.Container{{Name: "postgres"}}, want: true},
+		{name: "matching", role: "new", containers: []v1.Container{{Name: "postgres", Env: []v1.EnvVar{{Name: "AWS_ROLE_ARN", Value: "new"}}}}},
+		{name: "stale", role: "new", containers: []v1.Container{{Name: "postgres", Env: []v1.EnvVar{{Name: "AWS_ROLE_ARN", Value: "old"}}}}, want: true},
+		{name: "disable", containers: []v1.Container{{Name: "postgres", Env: []v1.EnvVar{{Name: "AWS_ROLE_ARN", Value: "old"}}}}, want: true},
+		{name: "disabled", containers: []v1.Container{{Name: "postgres"}}},
+		{name: "sidecar must receive injection", role: "new", containers: []v1.Container{{Name: "postgres", Env: []v1.EnvVar{{Name: "AWS_ROLE_ARN", Value: "new"}}}, {Name: "sidecar"}}, want: true},
+		{name: "skip sidecar", role: "new", containers: []v1.Container{{Name: "postgres", Env: []v1.EnvVar{{Name: "AWS_ROLE_ARN", Value: "new"}}}, {Name: "sidecar"}}, skip: "sidecar"},
+		{name: "init must receive injection", role: "new", containers: []v1.Container{{Name: "postgres", Env: []v1.EnvVar{{Name: "AWS_ROLE_ARN", Value: "new"}}}}, init: []v1.Container{{Name: "init"}}, want: true},
+		{name: "skip init", role: "new", containers: []v1.Container{{Name: "postgres", Env: []v1.EnvVar{{Name: "AWS_ROLE_ARN", Value: "new"}}}}, init: []v1.Container{{Name: "init"}}, skip: "init"},
+		{name: "skip all", role: "new", containers: []v1.Container{{Name: "postgres"}, {Name: "sidecar"}}, init: []v1.Container{{Name: "init"}}, skip: "postgres, sidecar, init"},
+		{name: "unresolved role", role: "new", containers: []v1.Container{{Name: "postgres", Env: []v1.EnvVar{{Name: "AWS_ROLE_ARN", ValueFrom: &v1.EnvVarSource{}}}}}, want: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			pod := &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{"eks.amazonaws.com/skip-containers": tt.skip}},
+				Spec:       v1.PodSpec{Containers: tt.containers, InitContainers: tt.init},
+			}
+			assert.Equal(t, tt.want, podIRSARoleMismatch(pod, tt.role))
+		})
+	}
+}
+
+func TestSyncStatefulSetAdmittedIRSA(t *testing.T) {
+	for _, tt := range []struct {
+		name                string
+		oldRole             string
+		role                string
+		replacementRole     string
+		missingToken        bool
+		oldTokenMissing     bool
+		oldMountMissing     bool
+		podRole             string
+		skip                string
+		audience            string
+		oldAudience         string
+		newAudience         string
+		conflictingOverride bool
+		failurePatchFails   bool
+		wantRotations       int
+		wantError           bool
+	}{
+		{name: "role to role", oldRole: "old", role: "new", replacementRole: "new", wantRotations: 1},
+		{name: "primary role to role", oldRole: "old", role: "new", replacementRole: "new", podRole: "master", wantRotations: 1},
+		{name: "matching", oldRole: "new", role: "new", replacementRole: "new"},
+		{name: "matching custom audience", oldRole: "new", role: "new", audience: "custom-audience", oldAudience: "custom-audience"},
+		{name: "stale audience", oldRole: "new", role: "new", replacementRole: "new", audience: "custom-audience", newAudience: "custom-audience", wantRotations: 1},
+		{name: "wrong replacement audience", oldRole: "old", role: "new", replacementRole: "new", audience: "custom-audience", wantRotations: 1, wantError: true},
+		{name: "conflicting override before rotation", oldRole: "old", role: "new", conflictingOverride: true, wantError: true},
+		{name: "matching role missing token", oldRole: "new", role: "new", oldTokenMissing: true, replacementRole: "new", wantRotations: 1},
+		{name: "matching role missing mount", oldRole: "new", role: "new", oldMountMissing: true, replacementRole: "new", wantRotations: 1},
+		{name: "matching role missing token replacement still malformed", oldRole: "new", role: "new", oldTokenMissing: true, replacementRole: "new", missingToken: true, wantRotations: 1, wantError: true},
+		{name: "enable", role: "new", replacementRole: "new", wantRotations: 1},
+		{name: "disable", oldRole: "old", wantRotations: 1},
+		{name: "disabled"},
+		{name: "skipped container", oldRole: "old", role: "new", skip: "postgres"},
+		{name: "replacement missing injection", oldRole: "old", role: "new", wantRotations: 1, wantError: true},
+		{name: "replacement wrong role", oldRole: "old", role: "new", replacementRole: "old", wantRotations: 1, wantError: true},
+		{name: "replacement missing token", oldRole: "old", role: "new", replacementRole: "new", missingToken: true, wantRotations: 1, wantError: true},
+		{name: "failure flag patch denied", oldRole: "old", role: "new", failurePatchFails: true, wantRotations: 1, wantError: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			pg := acidv1.Postgresql{
+				ObjectMeta: metav1.ObjectMeta{Name: "acid-irsa", Namespace: "test"},
+				Spec: acidv1.PostgresSpec{
+					Volume:  acidv1.Volume{Size: "1Gi"},
+					Patroni: acidv1.Patroni{TTL: 30, LoopWait: 10, RetryTimeout: 10},
+				},
+			}
+			client := k8sfake.NewSimpleClientset(&v1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{
+				Name: "postgres-pod", Namespace: "test", Annotations: map[string]string{
+					"eks.amazonaws.com/role-arn": tt.oldRole,
+					"eks.amazonaws.com/audience": tt.audience,
+				},
+			}})
+			cfg := Config{OpConfig: config.Config{
+				PodManagementPolicy: "ordered_ready", PodServiceAccountName: "postgres-pod", IRSARoleARN: tt.role,
+				PatroniAPICheckInterval: &metav1.Duration{Duration: time.Millisecond},
+				PatroniAPICheckTimeout:  &metav1.Duration{Duration: time.Millisecond},
+				Resources: config.Resources{
+					PodDeletionWaitTimeout: &metav1.Duration{Duration: time.Second},
+					PodLabelWaitTimeout:    &metav1.Duration{Duration: time.Second},
+					ClusterLabels:          map[string]string{"application": "spilo"}, ClusterNameLabel: "cluster-name", PodRoleLabel: "spilo-role",
+					DefaultCPURequest: "300m", DefaultCPULimit: "300m", DefaultMemoryRequest: "300Mi", DefaultMemoryLimit: "300Mi",
+				},
+			}}
+			kubeClient := k8sutil.KubernetesClient{PodsGetter: client.CoreV1(), ServiceAccountsGetter: client.CoreV1(), StatefulSetsGetter: client.AppsV1()}
+			c := New(cfg, kubeClient, pg, logger, record.NewFakeRecorder(100))
+			statefulSet, err := c.generateStatefulSet(&pg.Spec)
+			if !assert.NoError(t, err) || !assert.NoError(t, client.Tracker().Add(statefulSet)) {
+				return
+			}
+			if tt.conflictingOverride {
+				c.Spec.Env = []v1.EnvVar{{Name: "AWS_ROLE_ARN", Value: "custom-role"}}
+			}
+			oldPod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{
+				Name: "acid-irsa-0", Namespace: "test", UID: "old-uid", Labels: c.labelsSet(true),
+			}, Spec: *statefulSet.Spec.Template.Spec.DeepCopy(), Status: v1.PodStatus{Phase: v1.PodRunning, PodIP: "192.0.2.1"}}
+			if tt.skip != "" {
+				oldPod.Annotations = map[string]string{"eks.amazonaws.com/skip-containers": tt.skip}
+			}
+			oldPod.Labels["spilo-role"] = "replica"
+			if tt.podRole != "" {
+				oldPod.Labels["spilo-role"] = tt.podRole
+			}
+			setTestPodIRSA(oldPod, tt.oldRole)
+			if tt.oldAudience != "" {
+				oldPod.Spec.Volumes[0].Projected.Sources[0].ServiceAccountToken.Audience = tt.oldAudience
+			}
+			if tt.oldTokenMissing {
+				oldPod.Spec.Volumes = nil
+			}
+			if tt.oldMountMissing {
+				oldPod.Spec.Containers[0].VolumeMounts = nil
+			}
+			assert.NoError(t, client.Tracker().Add(oldPod))
+			newPod := oldPod.DeepCopy()
+			newPod.UID = "new-uid"
+			setTestPodIRSA(newPod, tt.replacementRole)
+			if tt.newAudience != "" {
+				newPod.Spec.Volumes[0].Projected.Sources[0].ServiceAccountToken.Audience = tt.newAudience
+			}
+			if tt.missingToken {
+				newPod.Spec.Volumes = nil
+			}
+			mockHTTP := mocks.NewMockHTTPClient(gomock.NewController(t))
+			mockHTTP.EXPECT().Get(gomock.Any()).DoAndReturn(func(url string) (*http.Response, error) {
+				body := `{"state":"running","role":"replica","pending_restart":false}`
+				if strings.HasSuffix(url, "/config") {
+					body = `{"postgresql":{"parameters":{"max_connections":50}},"ttl":30,"loop_wait":10,"retry_timeout":10}`
+				}
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+			}).AnyTimes()
+			c.patroni = patroni.New(patroniLogger, mockHTTP)
+			rotations := 0
+			client.PrependReactor("delete", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				rotations++
+				if err := client.Tracker().Delete(v1.SchemeGroupVersion.WithResource("pods"), oldPod.Namespace, oldPod.Name); err != nil {
+					return true, nil, err
+				}
+				if err := client.Tracker().Add(newPod); err != nil {
+					return true, nil, err
+				}
+				podName := spec.NamespacedName{Name: oldPod.Name, Namespace: oldPod.Namespace}
+				c.podSubscribersMu.RLock()
+				ch := c.podSubscribers[podName]
+				c.podSubscribersMu.RUnlock()
+				go func() {
+					ch <- PodEvent{EventType: PodEventDelete, PrevPod: oldPod}
+					ch <- PodEvent{EventType: PodEventAdd, CurPod: newPod}
+				}()
+				return true, nil, nil
+			})
+			if tt.failurePatchFails {
+				client.PrependReactor("patch", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+					if strings.Contains(string(action.(k8stesting.PatchAction).GetPatch()), irsaAdmissionFailureAnnotation) {
+						return true, nil, fmt.Errorf("failure flag patch denied")
+					}
+					return false, nil, nil
+				})
+			}
+			assert.NoError(t, c.syncPodServiceAccount())
+			serviceAccount, err := client.CoreV1().ServiceAccounts("test").Get(context.TODO(), "postgres-pod", metav1.GetOptions{})
+			assert.NoError(t, err)
+			assert.Equal(t, tt.audience, serviceAccount.Annotations["eks.amazonaws.com/audience"])
+			for attempt := 0; attempt < 3; attempt++ {
+				err := c.syncStatefulSet()
+				if tt.conflictingOverride {
+					assert.ErrorContains(t, err, "AWS_ROLE_ARN override conflicts with operator-managed IRSA")
+				} else if tt.wantError {
+					assert.ErrorContains(t, err, "IRSA")
+				} else {
+					assert.NoError(t, err)
+				}
+			}
+			assert.Equal(t, tt.wantRotations, rotations)
+			if tt.wantError && tt.wantRotations > 0 && !tt.failurePatchFails {
+				admitted, err := client.CoreV1().Pods("test").Get(context.TODO(), oldPod.Name, metav1.GetOptions{})
+				assert.NoError(t, err)
+				assert.Equal(t, "true", admitted.Annotations[irsaAdmissionFailureAnnotation])
+				restarted := New(cfg, kubeClient, pg, logger, record.NewFakeRecorder(100))
+				assert.ErrorContains(t, restarted.syncStatefulSet(), "automatic IRSA rotation is blocked")
+				assert.Equal(t, tt.wantRotations, rotations)
+			}
+			serviceAccountUpdated := tt.oldRole == tt.role
+			for _, action := range client.Actions() {
+				if action.GetVerb() == "update" && action.GetResource().Resource == "serviceaccounts" {
+					serviceAccountUpdated = true
+				}
+				if action.GetVerb() == "delete" && action.GetResource().Resource == "pods" {
+					assert.True(t, serviceAccountUpdated, "ServiceAccount must be reconciled before rotation")
+				}
+			}
+		})
+	}
+}
+
+func TestValidateIRSAEnvironmentOverrides(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		role      string
+		env       v1.EnvVar
+		skip      string
+		init      bool
+		wantError bool
+	}{
+		{name: "matching literal", role: "configured", env: v1.EnvVar{Name: "AWS_ROLE_ARN", Value: "configured"}},
+		{name: "conflicting literal", role: "configured", env: v1.EnvVar{Name: "AWS_ROLE_ARN", Value: "custom"}, wantError: true},
+		{name: "unresolved secret", role: "configured", env: v1.EnvVar{Name: "AWS_ROLE_ARN", ValueFrom: &v1.EnvVarSource{SecretKeyRef: &v1.SecretKeySelector{Key: "role"}}}, wantError: true},
+		{name: "skipped container", role: "configured", env: v1.EnvVar{Name: "AWS_ROLE_ARN", Value: "custom"}, skip: "custom"},
+		{name: "init conflict", role: "configured", env: v1.EnvVar{Name: "AWS_ROLE_ARN", Value: "custom"}, init: true, wantError: true},
+		{name: "skipped init", role: "configured", env: v1.EnvVar{Name: "AWS_ROLE_ARN", Value: "custom"}, init: true, skip: "custom"},
+		{name: "IRSA disabled", env: v1.EnvVar{Name: "AWS_ROLE_ARN", Value: "custom"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := &Cluster{Config: Config{OpConfig: config.Config{IRSARoleARN: tt.role}}}
+			template := &v1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{"eks.amazonaws.com/skip-containers": tt.skip}}}
+			container := v1.Container{Name: "custom", Env: []v1.EnvVar{tt.env}}
+			if tt.init {
+				template.Spec.InitContainers = []v1.Container{container}
+			} else {
+				template.Spec.Containers = []v1.Container{container}
+			}
+			err := c.validateIRSAEnvironmentOverrides(template)
+			if tt.wantError {
+				assert.ErrorContains(t, err, "AWS_ROLE_ARN override conflicts")
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
+}
 
 func TestMigrateSingleMasterPod(t *testing.T) {
 	for _, tt := range []struct {

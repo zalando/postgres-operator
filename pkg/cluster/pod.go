@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"path"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Masterminds/semver/v3"
@@ -34,6 +36,151 @@ func (c *Cluster) listPods() ([]v1.Pod, error) {
 	}
 
 	return pods.Items, nil
+}
+
+const irsaAdmissionFailureAnnotation = "zalando-postgres-operator-irsa-admission-failed"
+
+func irsaContainers(pod *v1.Pod) []v1.Container {
+	skipped := make(map[string]bool)
+	for _, name := range strings.Split(pod.Annotations["eks.amazonaws.com/skip-containers"], ",") {
+		skipped[strings.TrimSpace(name)] = true
+	}
+	containers := make([]v1.Container, 0)
+	for _, group := range [][]v1.Container{pod.Spec.InitContainers, pod.Spec.Containers} {
+		for _, container := range group {
+			if !skipped[container.Name] {
+				containers = append(containers, container)
+			}
+		}
+	}
+	return containers
+}
+
+func podIRSARoleMismatch(pod *v1.Pod, roleARN string) bool {
+	for _, container := range irsaContainers(pod) {
+		role := ""
+		for _, env := range container.Env {
+			if roleARN == "" && env.Name == "AWS_WEB_IDENTITY_TOKEN_FILE" && (env.Value != "" || env.ValueFrom != nil) {
+				return true
+			}
+			if env.Name == "AWS_ROLE_ARN" {
+				if env.ValueFrom != nil || env.Value != roleARN {
+					return true
+				}
+				role = env.Value
+			}
+		}
+		if role != roleARN {
+			return true
+		}
+	}
+	return false
+}
+
+func podIRSAInjectionError(pod *v1.Pod, roleARN, audience string) error {
+	if podIRSARoleMismatch(pod, roleARN) {
+		return fmt.Errorf("pod %q was admitted without the configured AWS_ROLE_ARN %q in all non-skipped containers", pod.Name, roleARN)
+	}
+	if roleARN == "" {
+		return nil
+	}
+	for _, container := range irsaContainers(pod) {
+		tokenPath := ""
+		for _, env := range container.Env {
+			if env.Name == "AWS_WEB_IDENTITY_TOKEN_FILE" && env.ValueFrom == nil {
+				tokenPath = env.Value
+			}
+		}
+		injected := false
+		for _, mount := range container.VolumeMounts {
+			for _, volume := range pod.Spec.Volumes {
+				if volume.Name != mount.Name || volume.Projected == nil {
+					continue
+				}
+				for _, source := range volume.Projected.Sources {
+					if source.ServiceAccountToken != nil && source.ServiceAccountToken.Audience == audience &&
+						path.Join(mount.MountPath, source.ServiceAccountToken.Path) == tokenPath {
+						injected = true
+					}
+				}
+			}
+		}
+		if !injected {
+			return fmt.Errorf("pod %q container %q is missing the admitted IRSA token environment or projected token mount with audience %q", pod.Name, container.Name, audience)
+		}
+	}
+	return nil
+}
+
+func (c *Cluster) expectedIRSAAudience() (string, error) {
+	audience := "sts.amazonaws.com"
+	if c.OpConfig.IRSARoleARN == "" {
+		return audience, nil
+	}
+	sa, err := c.KubeClient.ServiceAccounts(c.Namespace).Get(context.TODO(), c.OpConfig.PodServiceAccountName, metav1.GetOptions{})
+	if err != nil {
+		return "", fmt.Errorf("could not read IRSA audience from pod service account: %w", err)
+	}
+	if configured := sa.Annotations["eks.amazonaws.com/audience"]; configured != "" {
+		audience = configured
+	}
+	return audience, nil
+}
+
+func (c *Cluster) validateIRSAEnvironmentOverrides(template *v1.PodTemplateSpec) error {
+	if c.OpConfig.IRSARoleARN == "" {
+		return nil
+	}
+	pod := &v1.Pod{ObjectMeta: template.ObjectMeta, Spec: template.Spec}
+	for _, container := range irsaContainers(pod) {
+		for _, env := range container.Env {
+			if env.Name == "AWS_ROLE_ARN" && (env.ValueFrom != nil || env.Value != c.OpConfig.IRSARoleARN) {
+				return fmt.Errorf("container %q AWS_ROLE_ARN override conflicts with operator-managed IRSA role %q; remove the override or exclude the container with eks.amazonaws.com/skip-containers", container.Name, c.OpConfig.IRSARoleARN)
+			}
+		}
+	}
+	return nil
+}
+
+func (c *Cluster) podsRequiringIRSARotation(pods []v1.Pod) ([]v1.Pod, error) {
+	audience, err := c.expectedIRSAAudience()
+	if err != nil {
+		return nil, err
+	}
+	stale := make([]v1.Pod, 0)
+	for _, pod := range pods {
+		admissionErr := podIRSAInjectionError(&pod, c.OpConfig.IRSARoleARN, audience)
+		_, failed := c.irsaAdmissionFailures.Load(pod.UID)
+		if admissionErr != nil && (pod.Annotations[irsaAdmissionFailureAnnotation] == "true" || failed) {
+			return nil, fmt.Errorf("%w; automatic IRSA rotation is blocked: repair admission and replace the pod or clear %s", admissionErr, irsaAdmissionFailureAnnotation)
+		}
+		if admissionErr != nil {
+			stale = append(stale, pod)
+		}
+	}
+	return stale, nil
+}
+
+func (c *Cluster) verifyRecreatedPodIRSA(pod *v1.Pod) error {
+	audience, err := c.expectedIRSAAudience()
+	if err != nil {
+		return err
+	}
+	if err := podIRSAInjectionError(pod, c.OpConfig.IRSARoleARN, audience); err != nil {
+		c.irsaAdmissionFailures.Store(pod.UID, true)
+		c.logger.Errorf("IRSA admission failed after pod recreation: %v", err)
+		c.eventRecorder.Eventf(c.GetReference(), v1.EventTypeWarning, "IRSAAdmissionFailed", "%v", err)
+		patch, patchErr := metaAnnotationsPatch(map[string]string{irsaAdmissionFailureAnnotation: "true"})
+		if patchErr == nil {
+			_, patchErr = c.KubeClient.Pods(pod.Namespace).Patch(context.TODO(), pod.Name, types.MergePatchType, []byte(patch), metav1.PatchOptions{})
+		}
+		if patchErr != nil {
+			return fmt.Errorf("%w; could not persist IRSA admission failure: %v", err, patchErr)
+		}
+		c.irsaAdmissionFailures.Delete(pod.UID)
+		return fmt.Errorf("%w; automatic IRSA rotation is blocked until admission is repaired and the pod is replaced or %s is cleared", err, irsaAdmissionFailureAnnotation)
+	}
+	return nil
 }
 
 func (c *Cluster) getRolePods(role PostgresRole) ([]v1.Pod, error) {
@@ -440,6 +587,14 @@ func (c *Cluster) recreatePod(podName spec.NamespacedName) (*v1.Pod, error) {
 	}
 	pod, err := c.waitForPodLabel(ch, stopCh, nil)
 	if err != nil {
+		if admittedPod, getErr := c.KubeClient.Pods(podName.Namespace).Get(context.TODO(), podName.Name, metav1.GetOptions{}); getErr == nil {
+			if admissionErr := c.verifyRecreatedPodIRSA(admittedPod); admissionErr != nil {
+				return nil, admissionErr
+			}
+		}
+		return nil, err
+	}
+	if err := c.verifyRecreatedPodIRSA(pod); err != nil {
 		return nil, err
 	}
 	c.logger.Infof("pod %q has been recreated", podName)
