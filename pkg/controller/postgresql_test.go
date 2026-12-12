@@ -1,14 +1,20 @@
 package controller
 
 import (
+	"bytes"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
 
 	acidv1 "github.com/zalando/postgres-operator/v2/pkg/apis/acid.zalan.do/v1"
 	"github.com/zalando/postgres-operator/v2/pkg/spec"
+	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	kyaml "k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/client-go/tools/cache"
 )
 
@@ -23,6 +29,52 @@ func newPostgresqlTestController() *Controller {
 }
 
 var postgresqlTestController = newPostgresqlTestController()
+
+func TestManifestServiceAccountUpdateRBAC(t *testing.T) {
+	for _, name := range []string{"operator-service-account-rbac.yaml", "operator-service-account-rbac-openshift.yaml"} {
+		t.Run(name, func(t *testing.T) {
+			data, err := os.ReadFile(filepath.Join("..", "..", "manifests", name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			decoder := kyaml.NewYAMLOrJSONDecoder(bytes.NewReader(data), 4096)
+			required := map[string]string{"serviceaccounts": "update"}
+			found := make(map[string]bool)
+			for {
+				var role struct {
+					Kind  string
+					Rules []rbacv1.PolicyRule
+				}
+				if err := decoder.Decode(&role); err == io.EOF {
+					break
+				} else if err != nil {
+					t.Fatal(err)
+				}
+				if role.Kind != "ClusterRole" && role.Kind != "Role" {
+					continue
+				}
+				for _, rule := range role.Rules {
+					for _, resource := range rule.Resources {
+						verbRequired, needed := required[resource]
+						if !needed {
+							continue
+						}
+						for _, verb := range rule.Verbs {
+							if verb == verbRequired {
+								found[resource] = true
+							}
+						}
+					}
+				}
+			}
+			for resource, verb := range required {
+				if !found[resource] {
+					t.Fatalf("operator RBAC must allow %s on %s for IRSA reconciliation", verb, resource)
+				}
+			}
+		})
+	}
+}
 
 func TestControllerOwnershipOnPostgresql(t *testing.T) {
 	tests := []struct {

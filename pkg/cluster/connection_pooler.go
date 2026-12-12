@@ -494,6 +494,9 @@ func (c *Cluster) generateConnectionPoolerPodTemplate(role PostgresRole) (
 		podTemplate.Spec.Affinity = nodeAffinity
 	}
 
+	if err := c.validateIRSAEnvironmentOverrides(podTemplate); err != nil {
+		return nil, err
+	}
 	return podTemplate, nil
 }
 
@@ -674,6 +677,82 @@ func (c *Cluster) shouldCreateNodePortForPoolerService(role PostgresRole, spec *
 	default:
 		panic(fmt.Sprintf("Unknown role %v", role))
 	}
+}
+
+func poolerPodReady(pod *v1.Pod) bool {
+	if pod.Status.Phase != v1.PodRunning || pod.DeletionTimestamp != nil {
+		return false
+	}
+	for _, condition := range pod.Status.Conditions {
+		if condition.Type == v1.PodReady && condition.Status == v1.ConditionTrue {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Cluster) recreatePoolerPod(pod *v1.Pod, listOptions metav1.ListOptions) error {
+	failure, err := c.irsaFailureForPod(pod)
+	if err != nil {
+		return err
+	}
+	existing, err := c.listPoolerPods(listOptions)
+	if err != nil {
+		return err
+	}
+	deployment, err := c.KubeClient.Deployments(pod.Namespace).Get(context.TODO(), pod.Labels["connection-pooler"], metav1.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("could not read desired pooler replicas before replacement: %w", err)
+	}
+	desiredReplicas := int32(1)
+	if deployment.Spec.Replicas != nil {
+		desiredReplicas = *deployment.Spec.Replicas
+	}
+	known := make(map[types.UID]bool)
+	otherReady := false
+	for _, previous := range existing {
+		known[previous.UID] = true
+		if previous.UID != pod.UID && poolerPodReady(&previous) {
+			otherReady = true
+		}
+	}
+	if desiredReplicas > 1 && poolerPodReady(pod) && !otherReady {
+		return fmt.Errorf("postponing pooler recreation: another ready pooler must be available before deleting %q", pod.Name)
+	}
+	if err := c.KubeClient.Pods(pod.Namespace).Delete(context.TODO(), pod.Name, c.deleteOptions); err != nil {
+		return err
+	}
+	timeout := 5 * time.Minute
+	if c.OpConfig.PodLabelWaitTimeout != nil {
+		timeout = c.OpConfig.PodLabelWaitTimeout.Duration
+	}
+	var replacement *v1.Pod
+	if err := retryutil.Retry(time.Second, timeout, func() (bool, error) {
+		admitted, err := c.listPoolerPods(listOptions)
+		if err != nil {
+			return false, err
+		}
+		for index := range admitted {
+			candidate := &admitted[index]
+			if !known[candidate.UID] && candidate.DeletionTimestamp == nil {
+				if err := c.verifyRecreatedPodIRSA(candidate, failure.Attempts); err != nil {
+					return false, err
+				}
+				if !poolerPodReady(candidate) {
+					continue
+				}
+				replacement = candidate
+				return true, nil
+			}
+		}
+		return false, nil
+	}); err != nil {
+		return fmt.Errorf("could not observe a new Deployment pod after deleting pooler %q: %w", pod.Name, err)
+	}
+	if replacement == nil {
+		return fmt.Errorf("no ready replacement observed for pooler %q", pod.Name)
+	}
+	return nil
 }
 
 func (c *Cluster) listPoolerPods(listOptions metav1.ListOptions) ([]v1.Pod, error) {
@@ -1269,22 +1348,23 @@ func (c *Cluster) syncConnectionPoolerWorker(oldSpec, newSpec *acidv1.Postgresql
 	if err != nil {
 		return nil, err
 	}
-	for i, pod := range pods {
-		if c.getRollingUpdateAnnotationFromPod(&pod) == "true" {
-			podName := util.NameFromMeta(pods[i].ObjectMeta)
-			err := retryutil.Retry(1*time.Second, 5*time.Second,
-				func() (bool, error) {
-					err2 := c.KubeClient.Pods(podName.Namespace).Delete(
-						context.TODO(),
-						podName.Name,
-						c.deleteOptions)
-					if err2 != nil {
-						return false, err2
-					}
-					return true, nil
-				})
-			if err != nil {
-				return nil, fmt.Errorf("could not delete pooler pod: %v", err)
+	postgresAdmissionPending := c.irsaAdmissionPending
+	stalePoolerPods, err := c.podsRequiringIRSARotation(pods)
+	c.irsaAdmissionPending = postgresAdmissionPending || c.irsaAdmissionPending
+	if err != nil {
+		return nil, err
+	}
+	stalePoolerNames := make(map[string]bool)
+	for _, pod := range stalePoolerPods {
+		stalePoolerNames[pod.Name] = true
+	}
+	for _, pod := range pods {
+		if c.podIRSAInjectionError(&pod) != nil && !stalePoolerNames[pod.Name] {
+			continue
+		}
+		if stalePoolerNames[pod.Name] || c.getRollingUpdateAnnotationFromPod(&pod) == "true" {
+			if err := c.recreatePoolerPod(&pod, listOptions); err != nil {
+				return nil, fmt.Errorf("could not recreate pooler pod for IRSA admission: %w", err)
 			}
 		} else if changed, _ := c.compareAnnotations(pod.Annotations, deployment.Spec.Template.Annotations, nil); changed {
 			metadataReq := map[string]map[string]map[string]*string{"metadata": {}}
@@ -1300,6 +1380,18 @@ func (c *Cluster) syncConnectionPoolerWorker(oldSpec, newSpec *acidv1.Postgresql
 			_, err = c.KubeClient.Pods(pod.Namespace).Patch(context.TODO(), pod.Name, types.StrategicMergePatchType, patch, metav1.PatchOptions{})
 			if err != nil {
 				return nil, fmt.Errorf("could not patch annotations for %s connection pooler's pod %q: %v", role, pod.Name, err)
+			}
+		}
+	}
+	if len(stalePoolerPods) > 0 {
+		admitted, err := c.listPoolerPods(listOptions)
+		if err != nil {
+			return nil, err
+		}
+		c.irsaAdmissionPending = postgresAdmissionPending
+		for _, pod := range admitted {
+			if c.podIRSAInjectionError(&pod) != nil {
+				c.irsaAdmissionPending = true
 			}
 		}
 	}
