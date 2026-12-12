@@ -100,7 +100,8 @@ func (c *Cluster) Sync(newSpec *acidv1.Postgresql) error {
 	}
 
 	if err = c.syncPodServiceAccount(); err != nil {
-		c.logger.Errorf("could not sync pod service account: %v", err)
+		err = fmt.Errorf("could not sync pod service account: %v", err)
+		return err
 	}
 
 	if err = c.syncStatefulSet(); err != nil {
