@@ -799,6 +799,8 @@ spec:
 The operator sets the `labelSelector` of each constraint to the labels of the
 cluster's pods, so pods of the same Postgres cluster are spread among each other.
 A `labelSelector` defined in the manifest is replaced by the operator.
+Connection pooler pods get the same constraints, with the `labelSelector` set to
+their own labels.
 
 ## In-place major version upgrade
 
