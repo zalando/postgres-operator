@@ -624,6 +624,20 @@ class EndToEndTestCase(unittest.TestCase):
         self.eventuallyEqual(lambda: k8s.count_running_pods(), 2,
                              "No 2 pods running")
 
+        # Remove the logical slot so its lag cannot interfere with later
+        # rolling-update tests.
+        pg_patch_config["spec"]["patroni"]["slots"].pop(slot_to_change)
+        k8s.api.custom_objects_api.patch_namespaced_custom_object(
+            "acid.zalan.do", "v1", "default", "postgresqls", "acid-minimal-cluster",
+            {"spec": {"patroni": {"slots": {slot_to_change: None}}}})
+        self.eventuallyEqual(lambda: k8s.get_operator_state(), {"0": "idle"},
+                             "Operator does not get in sync")
+        self.eventuallyTrue(compare_config, "Postgres config not applied")
+        self.eventuallyEqual(
+            lambda: len(self.query_database(
+                leader.metadata.name, "postgres", get_slot_query % ("slot_name", slot_to_change))),
+            0, "The test logical replication slot was not deleted", 10, 5)
+
     @timeout_decorator.timeout(TEST_TIMEOUT_SEC)
     def test_cross_namespace_secrets(self):
         '''
