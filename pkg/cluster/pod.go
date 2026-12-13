@@ -21,6 +21,7 @@ import (
 	acidv1 "github.com/zalando/postgres-operator/v2/pkg/apis/acid.zalan.do/v1"
 	"github.com/zalando/postgres-operator/v2/pkg/spec"
 	"github.com/zalando/postgres-operator/v2/pkg/util"
+	"github.com/zalando/postgres-operator/v2/pkg/util/k8sutil"
 	"github.com/zalando/postgres-operator/v2/pkg/util/patroni"
 	"github.com/zalando/postgres-operator/v2/pkg/util/retryutil"
 )
@@ -133,14 +134,21 @@ func (c *Cluster) deletePods() error {
 
 func (c *Cluster) deletePod(podName spec.NamespacedName) error {
 	c.setProcessName("deleting pod %q", podName)
-	ch := c.registerPodSubscriber(podName)
-	defer c.unregisterPodSubscriber(podName)
-
 	if err := c.KubeClient.Pods(podName.Namespace).Delete(context.TODO(), podName.Name, c.deleteOptions); err != nil {
+		if k8sutil.ResourceNotFound(err) {
+			return nil
+		}
 		return err
 	}
 
-	return c.waitForPodDeletion(ch)
+	return retryutil.Retry(c.OpConfig.ResourceCheckInterval.Duration, c.OpConfig.PodDeletionWaitTimeout.Duration,
+		func() (bool, error) {
+			_, err := c.KubeClient.Pods(podName.Namespace).Get(context.TODO(), podName.Name, metav1.GetOptions{})
+			if k8sutil.ResourceNotFound(err) {
+				return true, nil
+			}
+			return false, err
+		})
 }
 
 func (c *Cluster) unregisterPodSubscriber(podName spec.NamespacedName) {

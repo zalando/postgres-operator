@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -17,13 +18,93 @@ import (
 	"github.com/zalando/postgres-operator/v2/pkg/util/patroni"
 	appsv1 "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/record"
 )
+
+func TestDeletePodsWithoutDeleteEvents(t *testing.T) {
+	pods := []runtime.Object{
+		&v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "acid-test-cluster-0", Namespace: "default", Labels: map[string]string{"application": "spilo", "cluster-name": "acid-test-cluster"}}},
+		&v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "acid-test-cluster-1", Namespace: "default", Labels: map[string]string{"application": "spilo", "cluster-name": "acid-test-cluster"}}},
+	}
+	client := k8sfake.NewSimpleClientset(pods...)
+	opConfig := config.Config{}
+	opConfig.PodDeletionWaitTimeout = &metav1.Duration{Duration: time.Second}
+	opConfig.ResourceCheckInterval = &metav1.Duration{Duration: time.Millisecond}
+	opConfig.ClusterNameLabel = "cluster-name"
+	opConfig.ClusterLabels = map[string]string{"application": "spilo"}
+	c := New(Config{OpConfig: opConfig}, k8sutil.KubernetesClient{PodsGetter: client.CoreV1()},
+		acidv1.Postgresql{ObjectMeta: metav1.ObjectMeta{Name: "acid-test-cluster", Namespace: "default"}}, logger, record.NewFakeRecorder(2))
+
+	if err := c.deletePods(); err != nil {
+		t.Fatal(err)
+	}
+	remaining, err := client.CoreV1().Pods("default").List(context.TODO(), metav1.ListOptions{})
+	if err != nil || len(remaining.Items) != 0 {
+		t.Fatalf("expected both pods to be deleted without events, remaining: %v, error: %v", remaining, err)
+	}
+}
+
+func TestDeletePodWaitsForDeletion(t *testing.T) {
+	podName := spec.NamespacedName{Namespace: "default", Name: "acid-test-cluster-0"}
+	for _, tt := range []struct {
+		name        string
+		deleteError error
+		getError    error
+		present     bool
+		delayed     bool
+		wantError   bool
+	}{
+		{name: "already deleted"},
+		{name: "eventual deletion", present: true, delayed: true},
+		{name: "waiting times out", present: true, wantError: true},
+		{name: "delete fails", present: true, deleteError: fmt.Errorf("delete failed"), wantError: true},
+		{name: "read fails", present: true, getError: fmt.Errorf("read failed"), wantError: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			client := k8sfake.NewSimpleClientset()
+			if tt.present {
+				if _, err := client.CoreV1().Pods(podName.Namespace).Create(context.TODO(),
+					&v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: podName.Name, Namespace: podName.Namespace}}, metav1.CreateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+				client.PrependReactor("delete", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+					return true, nil, tt.deleteError
+				})
+			}
+			if tt.getError != nil {
+				client.PrependReactor("get", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+					return true, nil, tt.getError
+				})
+			}
+			if tt.delayed {
+				reads := 0
+				client.PrependReactor("get", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+					reads++
+					if reads > 1 {
+						return true, nil, apierrors.NewNotFound(schema.GroupResource{Resource: "pods"}, podName.Name)
+					}
+					return false, nil, nil
+				})
+			}
+			opConfig := config.Config{}
+			opConfig.PodDeletionWaitTimeout = &metav1.Duration{Duration: 20 * time.Millisecond}
+			opConfig.ResourceCheckInterval = &metav1.Duration{Duration: time.Millisecond}
+			c := New(Config{OpConfig: opConfig}, k8sutil.KubernetesClient{PodsGetter: client.CoreV1()},
+				acidv1.Postgresql{ObjectMeta: metav1.ObjectMeta{Name: "acid-test-cluster", Namespace: podName.Namespace}}, logger, record.NewFakeRecorder(2))
+			err := c.deletePod(podName)
+			if (err != nil) != tt.wantError {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+}
 
 func TestMigrateSingleMasterPod(t *testing.T) {
 	for _, tt := range []struct {
