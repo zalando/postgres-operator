@@ -219,6 +219,14 @@ func (c *Controller) processEvent(event ClusterEvent, isInInitialList bool) {
 		}
 	}
 
+	if event.EventType == EventAdd && clusterFound && event.NewSpec.ObjectMeta.UID == cl.ObjectMeta.UID {
+		if eventType := initialAddEventType(&cl.Postgresql, event.NewSpec); eventType != "" {
+			lg.Infof("received add event for Postgres cluster changed during startup")
+			event.EventType = eventType
+			event.OldSpec = cl.Postgresql.DeepCopy()
+		}
+	}
+
 	switch event.EventType {
 	case EventAdd:
 		if clusterFound {
@@ -534,6 +542,15 @@ func (c *Controller) postgresqlAdd(obj interface{}) {
 		// We will not get multiple Add events for the same cluster
 		c.queueClusterEvent(nil, pg, EventAdd)
 	}
+}
+
+func initialAddEventType(current, added *acidv1.Postgresql) EventType {
+	if !reflect.DeepEqual(current.Spec, added.Spec) ||
+		!reflect.DeepEqual(current.Annotations, added.Annotations) ||
+		(current.DeletionTimestamp.IsZero() && !added.DeletionTimestamp.IsZero()) {
+		return EventUpdate
+	}
+	return ""
 }
 
 func (c *Controller) postgresqlUpdate(prev, cur interface{}) {
