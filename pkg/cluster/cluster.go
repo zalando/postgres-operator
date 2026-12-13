@@ -34,11 +34,10 @@ import (
 	policyv1 "k8s.io/api/policy/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/tools/reference"
 )
@@ -87,10 +86,14 @@ type Cluster struct {
 	pgUsers          map[string]spec.PgUser
 	pgUsersCache     map[string]spec.PgUser
 	systemUsers      map[string]spec.PgUser
+	podSubscribers   map[spec.NamespacedName]chan PodEvent
+	podSubscribersMu sync.RWMutex
 	pgDb             *sql.DB
 	mu               sync.Mutex
 	userSyncStrategy spec.UserSyncer
 	deleteOptions    metav1.DeleteOptions
+	podEventsStore   cache.Store
+	podEventsQueue   *cache.FIFO
 	replicationSlots map[string]interface{}
 
 	teamsAPIClient      teams.Interface
@@ -123,13 +126,25 @@ type compareLogicalBackupJobResult struct {
 func New(cfg Config, kubeClient k8sutil.KubernetesClient, pgSpec acidv1.Postgresql, logger *logrus.Entry, eventRecorder record.EventRecorder) *Cluster {
 	deletePropagationPolicy := metav1.DeletePropagationOrphan
 
+	keyFn := func(obj interface{}) (string, error) {
+		e, ok := obj.(PodEvent)
+		if !ok {
+			return "", fmt.Errorf("could not cast to pod event")
+		}
+
+		return fmt.Sprintf("%s-%s", e.PodName, e.ResourceVersion), nil
+	}
+	podEventsStore := cache.NewStore(keyFn)
+	podEventsQueue := cache.NewFIFO(keyFn)
+
 	passwordEncryption := passwordEncryptionFromSpec(&pgSpec.Spec)
 
 	cluster := &Cluster{
-		Config:      cfg,
-		Postgresql:  pgSpec,
-		pgUsers:     make(map[string]spec.PgUser),
-		systemUsers: make(map[string]spec.PgUser),
+		Config:         cfg,
+		Postgresql:     pgSpec,
+		pgUsers:        make(map[string]spec.PgUser),
+		systemUsers:    make(map[string]spec.PgUser),
+		podSubscribers: make(map[spec.NamespacedName]chan PodEvent),
 		kubeResources: kubeResources{
 			Secrets:           make(map[types.UID]*v1.Secret),
 			Services:          make(map[PostgresRole]*v1.Service),
@@ -145,6 +160,8 @@ func New(cfg Config, kubeClient k8sutil.KubernetesClient, pgSpec acidv1.Postgres
 			AdditionalOwnerRoles: cfg.OpConfig.AdditionalOwnerRoles,
 		},
 		deleteOptions:       metav1.DeleteOptions{PropagationPolicy: &deletePropagationPolicy},
+		podEventsStore:      podEventsStore,
+		podEventsQueue:      podEventsQueue,
 		KubeClient:          kubeClient,
 		currentMajorVersion: 0,
 		replicationSlots:    make(map[string]interface{}),
@@ -1337,6 +1354,70 @@ func (c *Cluster) NeedsRepair() (bool, acidv1.PostgresStatus) {
 	return !c.Status.Success(), c.Status
 }
 
+// ReceivePodEvent is called back by the controller in order to add the cluster's pod event to the queue.
+func (c *Cluster) ReceivePodEvent(event PodEvent) {
+	if err := c.podEventsStore.Add(event); err != nil {
+		c.logger.Errorf("error when receiving pod event for lookup: %v", err)
+	}
+	if err := c.podEventsQueue.Add(event); err != nil {
+		c.logger.Errorf("error when receiving pod events: %v", err)
+	}
+}
+
+func (c *Cluster) processPodEvent(obj interface{}, isInInitialList bool) error {
+	event, ok := obj.(PodEvent)
+	if !ok {
+		return fmt.Errorf("could not cast to PodEvent")
+	}
+
+	// can only take lock when (un)registerPodSubscriber is finshed
+	c.podSubscribersMu.RLock()
+	subscriber, ok := c.podSubscribers[spec.NamespacedName(event.PodName)]
+	if ok {
+		select {
+		case subscriber <- event:
+		default:
+			// ending up here when there is no receiver on the channel (i.e. waitForPodLabel finished)
+			// avoids blocking channel: https://gobyexample.com/non-blocking-channel-operations
+		}
+	}
+	// hold lock for the time of processing the event to avoid race condition
+	// with unregisterPodSubscriber closing the channel (see #1876)
+	c.podSubscribersMu.RUnlock()
+
+	return nil
+}
+
+// Run starts the pod event dispatching for the given cluster.
+func (c *Cluster) Run(stopCh <-chan struct{}) {
+	go c.processPodEventQueue(stopCh)
+}
+
+func (c *Cluster) processPodEventQueue(stopCh <-chan struct{}) {
+	for {
+		select {
+		case <-stopCh:
+			return
+		default:
+			_, err := c.podEventsQueue.Pop(cache.PopProcessFunc(func(obj interface{}, isInInitialList bool) error {
+				event, ok := obj.(PodEvent)
+				if !ok {
+					c.logger.Errorf("could not cast to pod event")
+					return nil // skip event to keep processing
+				}
+				c.processPodEvent(event, isInInitialList)
+				if err := c.podEventsStore.Delete(obj); err != nil {
+					c.logger.Errorf("failed to delete key from lookup store: %v", err)
+				}
+				return nil
+			}))
+			if err != nil {
+				c.logger.Errorf("error when processing pod event queue %v", err)
+			}
+		}
+	}
+}
+
 func (c *Cluster) initSystemUsers() {
 	// We don't actually use that to create users, delegating this
 	// task to Patroni. Those definitions are only used to create
@@ -1805,6 +1886,11 @@ func (c *Cluster) getSwitchoverScheduleAtTime(now time.Time) string {
 func (c *Cluster) Switchover(curMaster *v1.Pod, candidate spec.NamespacedName, scheduled bool) error {
 	var err error
 
+	stopCh := make(chan struct{})
+	ch := c.registerPodSubscriber(candidate)
+	defer c.unregisterPodSubscriber(candidate)
+	defer close(stopCh)
+
 	var scheduled_at string
 	if scheduled {
 		scheduled_at = c.GetSwitchoverSchedule()
@@ -1821,22 +1907,9 @@ func (c *Cluster) Switchover(curMaster *v1.Pod, candidate spec.NamespacedName, s
 		}
 		c.logger.Debugf("successfully switched over from %q to %q", curMaster.Name, candidate)
 		c.eventRecorder.Eventf(c.GetReference(), v1.EventTypeNormal, "Switchover", "Successfully switched over from %q to %q", curMaster.Name, candidate)
-		lastRole := ""
-		err = wait.PollUntilContextTimeout(context.TODO(), c.OpConfig.ResourceCheckInterval.Duration,
-			c.OpConfig.PodLabelWaitTimeout.Duration, true, func(ctx context.Context) (bool, error) {
-				pod, getErr := c.KubeClient.Pods(candidate.Namespace).Get(ctx, candidate.Name, metav1.GetOptions{})
-				if apierrors.IsNotFound(getErr) {
-					lastRole = "<pod not found>"
-					return false, nil
-				}
-				if getErr != nil {
-					return false, getErr
-				}
-				lastRole = pod.Labels[c.OpConfig.PodRoleLabel]
-				return pod.DeletionTimestamp == nil && PostgresRole(lastRole) == Master, nil
-			})
+		_, err = c.waitForPodLabel(ch, stopCh, nil)
 		if err != nil {
-			err = fmt.Errorf("could not confirm master pod label for %q (last role %q): %w", candidate, lastRole, err)
+			err = fmt.Errorf("could not get master pod label: %v", err)
 		}
 	} else {
 		if scheduled {

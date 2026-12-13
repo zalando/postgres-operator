@@ -13,15 +13,12 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/wait"
 
 	acidv1 "github.com/zalando/postgres-operator/v2/pkg/apis/acid.zalan.do/v1"
 	"github.com/zalando/postgres-operator/v2/pkg/spec"
 	"github.com/zalando/postgres-operator/v2/pkg/util"
-	"github.com/zalando/postgres-operator/v2/pkg/util/k8sutil"
 	"github.com/zalando/postgres-operator/v2/pkg/util/patroni"
 	"github.com/zalando/postgres-operator/v2/pkg/util/retryutil"
 )
@@ -134,21 +131,42 @@ func (c *Cluster) deletePods() error {
 
 func (c *Cluster) deletePod(podName spec.NamespacedName) error {
 	c.setProcessName("deleting pod %q", podName)
+	ch := c.registerPodSubscriber(podName)
+	defer c.unregisterPodSubscriber(podName)
+
 	if err := c.KubeClient.Pods(podName.Namespace).Delete(context.TODO(), podName.Name, c.deleteOptions); err != nil {
-		if k8sutil.ResourceNotFound(err) {
-			return nil
-		}
 		return err
 	}
 
-	return wait.PollUntilContextTimeout(context.TODO(), c.OpConfig.ResourceCheckInterval.Duration, c.OpConfig.PodDeletionWaitTimeout.Duration, true,
-		func(ctx context.Context) (bool, error) {
-			_, err := c.KubeClient.Pods(podName.Namespace).Get(ctx, podName.Name, metav1.GetOptions{})
-			if k8sutil.ResourceNotFound(err) {
-				return true, nil
-			}
-			return false, err
-		})
+	return c.waitForPodDeletion(ch)
+}
+
+func (c *Cluster) unregisterPodSubscriber(podName spec.NamespacedName) {
+	c.logger.Debugf("unsubscribing from pod %q events", podName)
+	c.podSubscribersMu.Lock()
+	defer c.podSubscribersMu.Unlock()
+
+	ch, ok := c.podSubscribers[podName]
+	if !ok {
+		panic("subscriber for pod '" + podName.String() + "' is not found")
+	}
+
+	delete(c.podSubscribers, podName)
+	close(ch)
+}
+
+func (c *Cluster) registerPodSubscriber(podName spec.NamespacedName) chan PodEvent {
+	c.logger.Debugf("subscribing to pod %q", podName)
+	c.podSubscribersMu.Lock()
+	defer c.podSubscribersMu.Unlock()
+
+	ch := make(chan PodEvent)
+	if _, ok := c.podSubscribers[podName]; ok {
+		panic("pod '" + podName.String() + "' is already subscribed")
+	}
+	c.podSubscribers[podName] = ch
+
+	return ch
 }
 
 func (c *Cluster) movePodFromEndOfLifeNode(pod *v1.Pod) (*v1.Pod, error) {
@@ -397,12 +415,16 @@ func (c *Cluster) allPodsRunning(pods []v1.Pod) bool {
 }
 
 func (c *Cluster) recreatePod(podName spec.NamespacedName) (*v1.Pod, error) {
+	stopCh := make(chan struct{})
+	ch := c.registerPodSubscriber(podName)
+	defer c.unregisterPodSubscriber(podName)
+	defer close(stopCh)
+
 	pods := c.KubeClient.Pods(podName.Namespace)
 	oldPod, err := pods.Get(context.TODO(), podName.Name, metav1.GetOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("could not get pod before recreation: %w", err)
 	}
-
 	deleteOptions := c.deleteOptions
 	deleteOptions.Preconditions = &metav1.Preconditions{UID: &oldPod.UID}
 	err = retryutil.Retry(1*time.Second, 5*time.Second,
@@ -420,41 +442,12 @@ func (c *Cluster) recreatePod(podName spec.NamespacedName) (*v1.Pod, error) {
 		return nil, fmt.Errorf("could not delete pod: %w", err)
 	}
 
-	var pod *v1.Pod
-	interval := c.OpConfig.ResourceCheckInterval.Duration
-	err = wait.PollUntilContextTimeout(context.TODO(), interval, c.OpConfig.PodDeletionWaitTimeout.Duration, true, func(ctx context.Context) (bool, error) {
-		current, err := pods.Get(ctx, podName.Name, metav1.GetOptions{})
-		if apierrors.IsNotFound(err) {
-			return true, nil
-		}
-		if err != nil {
-			return false, err
-		}
-		return current.UID != oldPod.UID, nil
-	})
-	if err != nil {
-		return nil, fmt.Errorf("pod deletion wait failed: %w", err)
+	if err := c.waitForPodDeletion(ch); err != nil {
+		return nil, err
 	}
-	err = wait.PollUntilContextTimeout(context.TODO(), interval, c.OpConfig.PodLabelWaitTimeout.Duration, true, func(ctx context.Context) (bool, error) {
-		current, err := pods.Get(ctx, podName.Name, metav1.GetOptions{})
-		if apierrors.IsNotFound(err) {
-			return false, nil
-		}
-		if err != nil {
-			return false, err
-		}
-		if current.UID == oldPod.UID || current.DeletionTimestamp != nil {
-			return false, nil
-		}
-		role := PostgresRole(current.Labels[c.OpConfig.PodRoleLabel])
-		if role != Master && role != Replica {
-			return false, nil
-		}
-		pod = current
-		return true, nil
-	})
+	pod, err := c.waitForPodLabel(ch, stopCh, nil)
 	if err != nil {
-		return nil, fmt.Errorf("pod label wait failed: %w", err)
+		return nil, err
 	}
 	c.logger.Infof("pod %q has been recreated", podName)
 	return pod, nil

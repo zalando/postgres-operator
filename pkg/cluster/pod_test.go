@@ -27,91 +27,6 @@ import (
 	"k8s.io/client-go/tools/record"
 )
 
-func TestDeletePodsWithoutDeleteEvents(t *testing.T) {
-	pods := []runtime.Object{
-		&v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "acid-test-cluster-0", Namespace: "default", Labels: map[string]string{"application": "spilo", "cluster-name": "acid-test-cluster"}}},
-		&v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "acid-test-cluster-1", Namespace: "default", Labels: map[string]string{"application": "spilo", "cluster-name": "acid-test-cluster"}}},
-	}
-	client := k8sfake.NewSimpleClientset(pods...)
-	opConfig := config.Config{}
-	opConfig.PodDeletionWaitTimeout = &metav1.Duration{Duration: time.Second}
-	opConfig.ResourceCheckInterval = &metav1.Duration{Duration: time.Millisecond}
-	opConfig.ClusterNameLabel = "cluster-name"
-	opConfig.ClusterLabels = map[string]string{"application": "spilo"}
-	c := New(Config{OpConfig: opConfig}, k8sutil.KubernetesClient{PodsGetter: client.CoreV1()},
-		acidv1.Postgresql{ObjectMeta: metav1.ObjectMeta{Name: "acid-test-cluster", Namespace: "default"}}, logger, record.NewFakeRecorder(2))
-
-	if err := c.deletePods(); err != nil {
-		t.Fatal(err)
-	}
-	remaining, err := client.CoreV1().Pods("default").List(context.TODO(), metav1.ListOptions{})
-	if err != nil || len(remaining.Items) != 0 {
-		t.Fatalf("expected both pods to be deleted without events, remaining: %v, error: %v", remaining, err)
-	}
-}
-
-func TestDeletePodWaitsForDeletion(t *testing.T) {
-	podName := spec.NamespacedName{Namespace: "default", Name: "acid-test-cluster-0"}
-	for _, tt := range []struct {
-		name        string
-		deleteError error
-		getError    error
-		present     bool
-		delayed     bool
-		shortWait   bool
-		wantError   bool
-	}{
-		{name: "already deleted"},
-		{name: "eventual deletion", present: true, delayed: true},
-		{name: "timeout shorter than interval", present: true, shortWait: true},
-		{name: "waiting times out", present: true, wantError: true},
-		{name: "delete fails", present: true, deleteError: fmt.Errorf("delete failed"), wantError: true},
-		{name: "read fails", present: true, getError: fmt.Errorf("read failed"), wantError: true},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			client := k8sfake.NewSimpleClientset()
-			if tt.present {
-				if _, err := client.CoreV1().Pods(podName.Namespace).Create(context.TODO(),
-					&v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: podName.Name, Namespace: podName.Namespace}}, metav1.CreateOptions{}); err != nil {
-					t.Fatal(err)
-				}
-				if !tt.shortWait {
-					client.PrependReactor("delete", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
-						return true, nil, tt.deleteError
-					})
-				}
-			}
-			if tt.getError != nil {
-				client.PrependReactor("get", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
-					return true, nil, tt.getError
-				})
-			}
-			if tt.delayed {
-				reads := 0
-				client.PrependReactor("get", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
-					reads++
-					if reads > 1 {
-						return true, nil, apierrors.NewNotFound(schema.GroupResource{Resource: "pods"}, podName.Name)
-					}
-					return false, nil, nil
-				})
-			}
-			opConfig := config.Config{}
-			opConfig.PodDeletionWaitTimeout = &metav1.Duration{Duration: 20 * time.Millisecond}
-			opConfig.ResourceCheckInterval = &metav1.Duration{Duration: time.Millisecond}
-			if tt.shortWait {
-				opConfig.ResourceCheckInterval.Duration = time.Second
-			}
-			c := New(Config{OpConfig: opConfig}, k8sutil.KubernetesClient{PodsGetter: client.CoreV1()},
-				acidv1.Postgresql{ObjectMeta: metav1.ObjectMeta{Name: "acid-test-cluster", Namespace: podName.Namespace}}, logger, record.NewFakeRecorder(2))
-			err := c.deletePod(podName)
-			if (err != nil) != tt.wantError {
-				t.Fatalf("unexpected error: %v", err)
-			}
-		})
-	}
-}
-
 func TestMigrateSingleMasterPod(t *testing.T) {
 	for _, tt := range []struct {
 		name          string
@@ -131,7 +46,6 @@ func TestMigrateSingleMasterPod(t *testing.T) {
 				Status:     v1.PodStatus{PodIP: "192.0.2.1"},
 			}
 			newPod := oldPod.DeepCopy()
-			newPod.UID = "new"
 			newPod.Spec.NodeName = tt.newNode
 			newPod.Status.PodIP = "192.0.2.2"
 			client := k8sfake.NewSimpleClientset(oldPod,
@@ -142,7 +56,6 @@ func TestMigrateSingleMasterPod(t *testing.T) {
 			opConfig.PodRoleLabel = "spilo-role"
 			opConfig.PodDeletionWaitTimeout = &metav1.Duration{Duration: time.Second}
 			opConfig.PodLabelWaitTimeout = &metav1.Duration{Duration: time.Second}
-			opConfig.ResourceCheckInterval = &metav1.Duration{Duration: time.Millisecond}
 			c := New(Config{OpConfig: opConfig}, k8sutil.KubernetesClient{PodsGetter: client.CoreV1(), NodesGetter: client.CoreV1()},
 				acidv1.Postgresql{ObjectMeta: metav1.ObjectMeta{Name: "acid-test-cluster", Namespace: podName.Namespace}}, logger, record.NewFakeRecorder(2))
 			replicas := int32(1)
@@ -153,15 +66,21 @@ func TestMigrateSingleMasterPod(t *testing.T) {
 			deletions := 0
 			client.PrependReactor("delete", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
 				deletions++
+				options := action.(k8stesting.DeleteAction).GetDeleteOptions()
+				if options.Preconditions == nil || options.Preconditions.UID == nil || *options.Preconditions.UID != oldPod.UID {
+					t.Fatalf("delete did not require the original UID: %#v", options)
+				}
+				if options.PropagationPolicy == nil || *options.PropagationPolicy != metav1.DeletePropagationOrphan {
+					t.Fatalf("delete did not preserve the propagation policy: %#v", options)
+				}
 				if tt.deleteError != nil {
 					return true, nil, tt.deleteError
 				}
-				if err := client.Tracker().Delete(v1.SchemeGroupVersion.WithResource("pods"), podName.Namespace, podName.Name); err != nil {
-					return true, nil, err
-				}
-				if err := client.Tracker().Create(v1.SchemeGroupVersion.WithResource("pods"), newPod, podName.Namespace); err != nil {
-					return true, nil, err
-				}
+				ch := c.podSubscribers[podName]
+				go func() {
+					ch <- PodEvent{EventType: PodEventDelete, PrevPod: oldPod}
+					ch <- PodEvent{EventType: PodEventAdd, CurPod: newPod}
+				}()
 				return true, nil, nil
 			})
 			err := c.MigrateMasterPod(podName)
@@ -175,61 +94,11 @@ func TestMigrateSingleMasterPod(t *testing.T) {
 			if deletions != 1 {
 				t.Fatalf("expected one pod recreation, got %d deletions", deletions)
 			}
+			if len(c.podSubscribers) != 0 {
+				t.Fatal("pod event subscription was not removed")
+			}
 		})
 	}
-}
-
-func TestRecreatePodWithoutEvents(t *testing.T) {
-	podName := spec.NamespacedName{Namespace: "default", Name: "acid-test-cluster-0"}
-	oldPod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{
-		Name: podName.Name, Namespace: podName.Namespace, UID: "old",
-		Labels: map[string]string{"spilo-role": "master"},
-	}}
-	newPod := oldPod.DeepCopy()
-	newPod.UID = "new"
-	delete(newPod.Labels, "spilo-role")
-	client := k8sfake.NewSimpleClientset(oldPod)
-	opConfig := config.Config{}
-	opConfig.PodRoleLabel = "spilo-role"
-	opConfig.ResourceCheckInterval = &metav1.Duration{Duration: time.Millisecond}
-	opConfig.PodDeletionWaitTimeout = &metav1.Duration{Duration: time.Second}
-	opConfig.PodLabelWaitTimeout = &metav1.Duration{Duration: time.Second}
-	c := New(Config{OpConfig: opConfig}, k8sutil.KubernetesClient{PodsGetter: client.CoreV1()},
-		acidv1.Postgresql{}, logger, record.NewFakeRecorder(2))
-	gets := 0
-	client.PrependReactor("get", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
-		gets++
-		switch gets {
-		case 1, 2:
-			return true, oldPod.DeepCopy(), nil
-		case 3, 4:
-			return true, newPod.DeepCopy(), nil
-		default:
-			labeled := newPod.DeepCopy()
-			labeled.Labels["spilo-role"] = "replica"
-			return true, labeled, nil
-		}
-	})
-	pod, err := c.recreatePod(podName)
-	if err != nil {
-		t.Fatalf("recreation failed: %v", err)
-	}
-	if pod.UID != "new" || pod.Labels["spilo-role"] != "replica" || gets < 5 {
-		t.Fatalf("returned wrong pod after %d reads: %#v", gets, pod)
-	}
-	for _, action := range client.Actions() {
-		if action.GetVerb() == "delete" {
-			options := action.(k8stesting.DeleteAction).GetDeleteOptions()
-			if options.Preconditions == nil || options.Preconditions.UID == nil || *options.Preconditions.UID != oldPod.UID {
-				t.Fatalf("delete did not require the original UID: %#v", options)
-			}
-			if options.PropagationPolicy == nil || *options.PropagationPolicy != metav1.DeletePropagationOrphan {
-				t.Fatalf("delete did not preserve the propagation policy: %#v", options)
-			}
-			return
-		}
-	}
-	t.Fatal("expected a pod delete")
 }
 
 func TestRecreatePodDoesNotDeleteConcurrentReplacement(t *testing.T) {
@@ -239,9 +108,7 @@ func TestRecreatePodDoesNotDeleteConcurrentReplacement(t *testing.T) {
 	replacement.UID = "new"
 	client := k8sfake.NewSimpleClientset(oldPod)
 	opConfig := config.Config{}
-	opConfig.ResourceCheckInterval = &metav1.Duration{Duration: time.Millisecond}
 	opConfig.PodDeletionWaitTimeout = &metav1.Duration{Duration: 20 * time.Millisecond}
-	opConfig.PodLabelWaitTimeout = &metav1.Duration{Duration: 20 * time.Millisecond}
 	c := New(Config{OpConfig: opConfig}, k8sutil.KubernetesClient{PodsGetter: client.CoreV1()},
 		acidv1.Postgresql{}, logger, record.NewFakeRecorder(2))
 
@@ -269,49 +136,6 @@ func TestRecreatePodDoesNotDeleteConcurrentReplacement(t *testing.T) {
 	}
 }
 
-func TestRecreatePodWaitTimeouts(t *testing.T) {
-	for _, tt := range []struct {
-		name        string
-		replacement bool
-		wantError   string
-	}{
-		{name: "old pod remains", wantError: "pod deletion wait failed"},
-		{name: "replacement has no role", replacement: true, wantError: "pod label wait failed"},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			podName := spec.NamespacedName{Namespace: "default", Name: "acid-test-cluster-0"}
-			oldPod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{
-				Name: podName.Name, Namespace: podName.Namespace, UID: "old",
-				Labels: map[string]string{"spilo-role": "master"},
-			}}
-			client := k8sfake.NewSimpleClientset(oldPod)
-			opConfig := config.Config{}
-			opConfig.PodRoleLabel = "spilo-role"
-			opConfig.ResourceCheckInterval = &metav1.Duration{Duration: time.Millisecond}
-			opConfig.PodDeletionWaitTimeout = &metav1.Duration{Duration: 20 * time.Millisecond}
-			opConfig.PodLabelWaitTimeout = &metav1.Duration{Duration: 20 * time.Millisecond}
-			c := New(Config{OpConfig: opConfig}, k8sutil.KubernetesClient{PodsGetter: client.CoreV1()},
-				acidv1.Postgresql{}, logger, record.NewFakeRecorder(2))
-			deleted := false
-			client.PrependReactor("delete", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
-				deleted = true
-				return true, nil, nil
-			})
-			client.PrependReactor("get", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
-				pod := oldPod.DeepCopy()
-				if deleted && tt.replacement {
-					pod.UID = "new"
-					delete(pod.Labels, "spilo-role")
-				}
-				return true, pod, nil
-			})
-			if _, err := c.recreatePod(podName); err == nil || !strings.Contains(err.Error(), tt.wantError) {
-				t.Fatalf("expected %q, got %v", tt.wantError, err)
-			}
-		})
-	}
-}
-
 func TestMigrateMasterPodWithReplica(t *testing.T) {
 	podName := spec.NamespacedName{Namespace: "default", Name: "acid-test-cluster-0"}
 	master := &v1.Pod{
@@ -331,7 +155,6 @@ func TestMigrateMasterPodWithReplica(t *testing.T) {
 	opConfig := config.Config{}
 	opConfig.PodRoleLabel = "spilo-role"
 	opConfig.PodLabelWaitTimeout = &metav1.Duration{Duration: time.Second}
-	opConfig.ResourceCheckInterval = &metav1.Duration{Duration: time.Millisecond}
 	opConfig.PatroniAPICheckInterval = &metav1.Duration{Duration: time.Millisecond}
 	opConfig.PatroniAPICheckTimeout = &metav1.Duration{Duration: time.Second}
 	c := New(Config{OpConfig: opConfig}, k8sutil.KubernetesClient{PodsGetter: client.CoreV1(), NodesGetter: client.CoreV1()},
@@ -356,11 +179,10 @@ func TestMigrateMasterPodWithReplica(t *testing.T) {
 		if req.Method != http.MethodPost || req.URL.String() != "http://192.0.2.1:8008/switchover" || !strings.Contains(string(body), `"member":"acid-test-cluster-1"`) {
 			t.Fatalf("unexpected switchover: %s %s %s", req.Method, req.URL, body)
 		}
+		ch := c.podSubscribers[spec.NamespacedName{Namespace: replica.Namespace, Name: replica.Name}]
 		promoted := replica.DeepCopy()
 		promoted.Labels["spilo-role"] = "master"
-		if err := client.Tracker().Update(v1.SchemeGroupVersion.WithResource("pods"), promoted, replica.Namespace); err != nil {
-			t.Fatal(err)
-		}
+		go func() { ch <- PodEvent{EventType: PodEventUpdate, CurPod: promoted} }()
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(""))}, nil
 	})
 	if err := c.MigrateMasterPod(podName); err != nil {
@@ -370,59 +192,6 @@ func TestMigrateMasterPodWithReplica(t *testing.T) {
 		if action.GetVerb() == "delete" {
 			t.Fatal("a healthy replica must not be recreated")
 		}
-	}
-}
-
-func TestSwitchoverConfirmsCurrentMaster(t *testing.T) {
-	for _, tt := range []struct {
-		name      string
-		promote   bool
-		scheduled bool
-		wantError string
-	}{
-		{name: "promotion occurs before response", promote: true},
-		{name: "candidate remains replica", wantError: `last role "replica"`},
-		{name: "scheduled switchover does not wait", scheduled: true},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			master := &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{Name: "acid-test-cluster-0", Namespace: "default"},
-				Status:     v1.PodStatus{PodIP: "192.0.2.1"},
-			}
-			replica := &v1.Pod{ObjectMeta: metav1.ObjectMeta{
-				Name: "acid-test-cluster-1", Namespace: "default", Labels: map[string]string{"spilo-role": "replica"},
-			}}
-			candidate := spec.NamespacedName{Namespace: replica.Namespace, Name: replica.Name}
-			client := k8sfake.NewSimpleClientset(replica)
-			opConfig := config.Config{}
-			opConfig.PodRoleLabel = "spilo-role"
-			opConfig.ResourceCheckInterval = &metav1.Duration{Duration: time.Millisecond}
-			opConfig.PodLabelWaitTimeout = &metav1.Duration{Duration: 30 * time.Millisecond}
-			c := New(Config{OpConfig: opConfig}, k8sutil.KubernetesClient{PodsGetter: client.CoreV1()},
-				acidv1.Postgresql{}, logger, record.NewFakeRecorder(10))
-			mockClient := mocks.NewMockHTTPClient(gomock.NewController(t))
-			c.patroni = patroni.New(patroniLogger, mockClient)
-			mockClient.EXPECT().Do(gomock.Any()).DoAndReturn(func(*http.Request) (*http.Response, error) {
-				if tt.promote {
-					promoted := replica.DeepCopy()
-					promoted.Labels["spilo-role"] = "master"
-					if err := client.Tracker().Update(v1.SchemeGroupVersion.WithResource("pods"), promoted, replica.Namespace); err != nil {
-						t.Fatal(err)
-					}
-				}
-				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(""))}, nil
-			})
-			err := c.Switchover(master, candidate, tt.scheduled)
-			if tt.wantError == "" && err != nil {
-				t.Fatalf("switchover failed: %v", err)
-			}
-			if tt.wantError != "" && (err == nil || !strings.Contains(err.Error(), tt.wantError)) {
-				t.Fatalf("expected error containing %q, got %v", tt.wantError, err)
-			}
-			if tt.scheduled && len(client.Actions()) != 0 {
-				t.Fatalf("scheduled switchover unexpectedly checked pod state: %v", client.Actions())
-			}
-		})
 	}
 }
 

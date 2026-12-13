@@ -61,7 +61,9 @@ type Controller struct {
 
 	postgresqlInformer   cache.SharedIndexInformer
 	postgresTeamInformer cache.SharedIndexInformer
+	podInformer          cache.SharedIndexInformer
 	nodesInformer        cache.SharedIndexInformer
+	podCh                chan cluster.PodEvent
 
 	clusterEventStores    []cache.Store // [workerID]Store
 	clusterEventQueues    []*cache.FIFO // [workerID]Queue
@@ -113,6 +115,7 @@ func NewController(controllerConfig *spec.ControllerConfig, controllerId string)
 		clusterHistory:   make(map[spec.NamespacedName]ringlog.RingLogger),
 		teamClusters:     make(map[string][]spec.NamespacedName),
 		stopCh:           make(chan struct{}),
+		podCh:            make(chan cluster.PodEvent),
 	}
 	logger.Hooks.Add(c)
 
@@ -407,6 +410,16 @@ func (c *Controller) initSharedInformers() {
 		})
 	}
 
+	// Pods
+	c.podInformer = informers_core_v1.NewPodInformer(c.KubeClient.Clientset,
+		c.opConfig.WatchedNamespace, constants.QueueResyncPeriodPod, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+
+	c.podInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc:    c.podAdd,
+		UpdateFunc: c.podUpdate,
+		DeleteFunc: c.podDelete,
+	})
+
 	// Kubernetes Nodes
 	c.nodesInformer = informers_core_v1.NewNodeInformer(c.KubeClient.Clientset, constants.QueueResyncPeriodNode,
 		cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
@@ -434,7 +447,8 @@ func (c *Controller) Run(stopCh <-chan struct{}, wg *sync.WaitGroup) {
 		panic("could not acquire initial list of clusters")
 	}
 
-	wg.Add(4 + util.Bool2Int(c.opConfig.EnablePostgresTeamCRD))
+	wg.Add(5 + util.Bool2Int(c.opConfig.EnablePostgresTeamCRD))
+	go c.runPodInformer(stopCh, wg)
 	go c.runPostgresqlInformer(stopCh, wg)
 	go c.clusterResync(stopCh, wg)
 	go c.apiserver.Run(stopCh, wg)
@@ -445,6 +459,12 @@ func (c *Controller) Run(stopCh <-chan struct{}, wg *sync.WaitGroup) {
 	}
 
 	c.logger.Info("started working in background")
+}
+
+func (c *Controller) runPodInformer(stopCh <-chan struct{}, wg *sync.WaitGroup) {
+	defer wg.Done()
+
+	c.podInformer.Run(stopCh)
 }
 
 func (c *Controller) runPostgresqlInformer(stopCh <-chan struct{}, wg *sync.WaitGroup) {
