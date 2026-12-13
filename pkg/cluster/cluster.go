@@ -39,7 +39,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/rest"
-	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/tools/reference"
 )
@@ -88,14 +87,10 @@ type Cluster struct {
 	pgUsers          map[string]spec.PgUser
 	pgUsersCache     map[string]spec.PgUser
 	systemUsers      map[string]spec.PgUser
-	podSubscribers   map[spec.NamespacedName]chan PodEvent
-	podSubscribersMu sync.RWMutex
 	pgDb             *sql.DB
 	mu               sync.Mutex
 	userSyncStrategy spec.UserSyncer
 	deleteOptions    metav1.DeleteOptions
-	podEventsStore   cache.Store
-	podEventsQueue   *cache.FIFO
 	replicationSlots map[string]interface{}
 
 	teamsAPIClient      teams.Interface
@@ -128,25 +123,13 @@ type compareLogicalBackupJobResult struct {
 func New(cfg Config, kubeClient k8sutil.KubernetesClient, pgSpec acidv1.Postgresql, logger *logrus.Entry, eventRecorder record.EventRecorder) *Cluster {
 	deletePropagationPolicy := metav1.DeletePropagationOrphan
 
-	keyFn := func(obj interface{}) (string, error) {
-		e, ok := obj.(PodEvent)
-		if !ok {
-			return "", fmt.Errorf("could not cast to pod event")
-		}
-
-		return fmt.Sprintf("%s-%s", e.PodName, e.ResourceVersion), nil
-	}
-	podEventsStore := cache.NewStore(keyFn)
-	podEventsQueue := cache.NewFIFO(keyFn)
-
 	passwordEncryption := passwordEncryptionFromSpec(&pgSpec.Spec)
 
 	cluster := &Cluster{
-		Config:         cfg,
-		Postgresql:     pgSpec,
-		pgUsers:        make(map[string]spec.PgUser),
-		systemUsers:    make(map[string]spec.PgUser),
-		podSubscribers: make(map[spec.NamespacedName]chan PodEvent),
+		Config:      cfg,
+		Postgresql:  pgSpec,
+		pgUsers:     make(map[string]spec.PgUser),
+		systemUsers: make(map[string]spec.PgUser),
 		kubeResources: kubeResources{
 			Secrets:           make(map[types.UID]*v1.Secret),
 			Services:          make(map[PostgresRole]*v1.Service),
@@ -162,8 +145,6 @@ func New(cfg Config, kubeClient k8sutil.KubernetesClient, pgSpec acidv1.Postgres
 			AdditionalOwnerRoles: cfg.OpConfig.AdditionalOwnerRoles,
 		},
 		deleteOptions:       metav1.DeleteOptions{PropagationPolicy: &deletePropagationPolicy},
-		podEventsStore:      podEventsStore,
-		podEventsQueue:      podEventsQueue,
 		KubeClient:          kubeClient,
 		currentMajorVersion: 0,
 		replicationSlots:    make(map[string]interface{}),
@@ -1354,70 +1335,6 @@ func (c *Cluster) NeedsRepair() (bool, acidv1.PostgresStatus) {
 	c.specMu.RLock()
 	defer c.specMu.RUnlock()
 	return !c.Status.Success(), c.Status
-}
-
-// ReceivePodEvent is called back by the controller in order to add the cluster's pod event to the queue.
-func (c *Cluster) ReceivePodEvent(event PodEvent) {
-	if err := c.podEventsStore.Add(event); err != nil {
-		c.logger.Errorf("error when receiving pod event for lookup: %v", err)
-	}
-	if err := c.podEventsQueue.Add(event); err != nil {
-		c.logger.Errorf("error when receiving pod events: %v", err)
-	}
-}
-
-func (c *Cluster) processPodEvent(obj interface{}, isInInitialList bool) error {
-	event, ok := obj.(PodEvent)
-	if !ok {
-		return fmt.Errorf("could not cast to PodEvent")
-	}
-
-	// can only take lock when (un)registerPodSubscriber is finshed
-	c.podSubscribersMu.RLock()
-	subscriber, ok := c.podSubscribers[spec.NamespacedName(event.PodName)]
-	if ok {
-		select {
-		case subscriber <- event:
-		default:
-			// ending up here when there is no receiver on the channel (i.e. waitForPodLabel finished)
-			// avoids blocking channel: https://gobyexample.com/non-blocking-channel-operations
-		}
-	}
-	// hold lock for the time of processing the event to avoid race condition
-	// with unregisterPodSubscriber closing the channel (see #1876)
-	c.podSubscribersMu.RUnlock()
-
-	return nil
-}
-
-// Run starts the pod event dispatching for the given cluster.
-func (c *Cluster) Run(stopCh <-chan struct{}) {
-	go c.processPodEventQueue(stopCh)
-}
-
-func (c *Cluster) processPodEventQueue(stopCh <-chan struct{}) {
-	for {
-		select {
-		case <-stopCh:
-			return
-		default:
-			_, err := c.podEventsQueue.Pop(cache.PopProcessFunc(func(obj interface{}, isInInitialList bool) error {
-				event, ok := obj.(PodEvent)
-				if !ok {
-					c.logger.Errorf("could not cast to pod event")
-					return nil // skip event to keep processing
-				}
-				c.processPodEvent(event, isInInitialList)
-				if err := c.podEventsStore.Delete(obj); err != nil {
-					c.logger.Errorf("failed to delete key from lookup store: %v", err)
-				}
-				return nil
-			}))
-			if err != nil {
-				c.logger.Errorf("error when processing pod event queue %v", err)
-			}
-		}
-	}
 }
 
 func (c *Cluster) initSystemUsers() {

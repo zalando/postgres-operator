@@ -25,25 +25,6 @@ const (
 	SyncStandby   PostgresRole = "sync_standby"
 )
 
-// PodEventType represents the type of a pod-related event
-type PodEventType string
-
-// Possible values for the EventType
-const (
-	PodEventAdd    PodEventType = "ADD"
-	PodEventUpdate PodEventType = "UPDATE"
-	PodEventDelete PodEventType = "DELETE"
-)
-
-// PodEvent describes the event for a single Pod
-type PodEvent struct {
-	ResourceVersion string
-	PodName         types.NamespacedName
-	PrevPod         *v1.Pod
-	CurPod          *v1.Pod
-	EventType       PodEventType
-}
-
 // Process describes process of the cluster
 type Process struct {
 	Name      string

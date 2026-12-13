@@ -168,7 +168,6 @@ func (c *Controller) addCluster(lg *logrus.Entry, clusterName spec.NamespacedNam
 	}
 
 	cl := cluster.New(c.makeClusterConfig(), c.KubeClient, *pgSpec, lg, c.eventRecorder)
-	cl.Run(c.stopCh)
 	teamName := strings.ToLower(cl.Spec.TeamID)
 
 	defer c.clustersMu.Unlock()

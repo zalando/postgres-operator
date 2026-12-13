@@ -151,34 +151,6 @@ func (c *Cluster) deletePod(podName spec.NamespacedName) error {
 		})
 }
 
-func (c *Cluster) unregisterPodSubscriber(podName spec.NamespacedName) {
-	c.logger.Debugf("unsubscribing from pod %q events", podName)
-	c.podSubscribersMu.Lock()
-	defer c.podSubscribersMu.Unlock()
-
-	ch, ok := c.podSubscribers[podName]
-	if !ok {
-		panic("subscriber for pod '" + podName.String() + "' is not found")
-	}
-
-	delete(c.podSubscribers, podName)
-	close(ch)
-}
-
-func (c *Cluster) registerPodSubscriber(podName spec.NamespacedName) chan PodEvent {
-	c.logger.Debugf("subscribing to pod %q", podName)
-	c.podSubscribersMu.Lock()
-	defer c.podSubscribersMu.Unlock()
-
-	ch := make(chan PodEvent)
-	if _, ok := c.podSubscribers[podName]; ok {
-		panic("pod '" + podName.String() + "' is already subscribed")
-	}
-	c.podSubscribers[podName] = ch
-
-	return ch
-}
-
 func (c *Cluster) movePodFromEndOfLifeNode(pod *v1.Pod) (*v1.Pod, error) {
 	var (
 		eol    bool
@@ -431,19 +403,21 @@ func (c *Cluster) recreatePod(podName spec.NamespacedName) (*v1.Pod, error) {
 		return nil, fmt.Errorf("could not get pod before recreation: %w", err)
 	}
 
+	deleteOptions := c.deleteOptions
+	deleteOptions.Preconditions = &metav1.Preconditions{UID: &oldPod.UID}
 	err = retryutil.Retry(1*time.Second, 5*time.Second,
 		func() (bool, error) {
 			err2 := pods.Delete(
 				context.TODO(),
 				podName.Name,
-				c.deleteOptions)
+				deleteOptions)
 			if err2 != nil {
 				return false, err2
 			}
 			return true, nil
 		})
 	if err != nil {
-		return nil, fmt.Errorf("could not delete pod: %v", err)
+		return nil, fmt.Errorf("could not delete pod: %w", err)
 	}
 
 	var pod *v1.Pod

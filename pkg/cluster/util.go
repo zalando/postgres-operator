@@ -341,20 +341,6 @@ func (c *Cluster) annotationsSet(annotations map[string]string) map[string]strin
 	return nil
 }
 
-func (c *Cluster) waitForPodDeletion(podEvents chan PodEvent) error {
-	timeout := time.After(c.OpConfig.PodDeletionWaitTimeout.Duration)
-	for {
-		select {
-		case podEvent := <-podEvents:
-			if podEvent.EventType == PodEventDelete {
-				return nil
-			}
-		case <-timeout:
-			return fmt.Errorf("pod deletion wait timeout")
-		}
-	}
-}
-
 func (c *Cluster) waitStatefulsetReady() error {
 	return retryutil.Retry(c.OpConfig.ResourceCheckInterval.Duration, c.OpConfig.ResourceCheckTimeout.Duration,
 		func() (bool, error) {
