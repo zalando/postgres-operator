@@ -455,7 +455,9 @@ class K8s:
             return None
         pod = pod.metadata.name
 
-        r = self.exec_with_kubectl(pod, "curl --silent --show-error --max-time 10 localhost:8080/workers/all/status/")
+        r = self.exec_with_kubectl(
+            pod, "curl --silent --show-error --fail-with-body --max-time 10 localhost:8080/workers/all/status/"
+        )
         self.last_operator_state_observation = "pod={}, exit_code={}, stdout={!r}, stderr={!r}".format(
             pod, r.returncode, r.stdout[:4096].decode(errors="replace"), r.stderr[:4096].decode(errors="replace")
         )

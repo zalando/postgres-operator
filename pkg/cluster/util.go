@@ -341,28 +341,6 @@ func (c *Cluster) annotationsSet(annotations map[string]string) map[string]strin
 	return nil
 }
 
-func (c *Cluster) waitForPodLabel(podEvents chan PodEvent, stopCh chan struct{}, role *PostgresRole) (*v1.Pod, error) {
-	timeout := time.After(c.OpConfig.PodLabelWaitTimeout.Duration)
-	for {
-		select {
-		case podEvent := <-podEvents:
-			podRole := PostgresRole(podEvent.CurPod.Labels[c.OpConfig.PodRoleLabel])
-
-			if role == nil {
-				if podRole == Master || podRole == Replica {
-					return podEvent.CurPod, nil
-				}
-			} else if *role == podRole {
-				return podEvent.CurPod, nil
-			}
-		case <-timeout:
-			return nil, fmt.Errorf("pod label wait timeout")
-		case <-stopCh:
-			return nil, fmt.Errorf("pod label wait cancelled")
-		}
-	}
-}
-
 func (c *Cluster) waitForPodDeletion(podEvents chan PodEvent) error {
 	timeout := time.After(c.OpConfig.PodDeletionWaitTimeout.Duration)
 	for {

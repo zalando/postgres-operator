@@ -19,6 +19,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/record"
@@ -196,6 +197,7 @@ func TestMigrateMasterPodWithReplica(t *testing.T) {
 	opConfig := config.Config{}
 	opConfig.PodRoleLabel = "spilo-role"
 	opConfig.PodLabelWaitTimeout = &metav1.Duration{Duration: time.Second}
+	opConfig.ResourceCheckInterval = &metav1.Duration{Duration: time.Millisecond}
 	opConfig.PatroniAPICheckInterval = &metav1.Duration{Duration: time.Millisecond}
 	opConfig.PatroniAPICheckTimeout = &metav1.Duration{Duration: time.Second}
 	c := New(Config{OpConfig: opConfig}, k8sutil.KubernetesClient{PodsGetter: client.CoreV1(), NodesGetter: client.CoreV1()},
@@ -220,10 +222,11 @@ func TestMigrateMasterPodWithReplica(t *testing.T) {
 		if req.Method != http.MethodPost || req.URL.String() != "http://192.0.2.1:8008/switchover" || !strings.Contains(string(body), `"member":"acid-test-cluster-1"`) {
 			t.Fatalf("unexpected switchover: %s %s %s", req.Method, req.URL, body)
 		}
-		ch := c.podSubscribers[spec.NamespacedName{Namespace: replica.Namespace, Name: replica.Name}]
 		promoted := replica.DeepCopy()
 		promoted.Labels["spilo-role"] = "master"
-		go func() { ch <- PodEvent{EventType: PodEventUpdate, CurPod: promoted} }()
+		if err := client.Tracker().Update(v1.SchemeGroupVersion.WithResource("pods"), promoted, replica.Namespace); err != nil {
+			t.Fatal(err)
+		}
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(""))}, nil
 	})
 	if err := c.MigrateMasterPod(podName); err != nil {
@@ -233,6 +236,62 @@ func TestMigrateMasterPodWithReplica(t *testing.T) {
 		if action.GetVerb() == "delete" {
 			t.Fatal("a healthy replica must not be recreated")
 		}
+	}
+}
+
+func TestSwitchoverConfirmsCurrentMaster(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		promote   bool
+		scheduled bool
+		wantError string
+	}{
+		{name: "promotion event arrives before response", promote: true},
+		{name: "candidate remains replica", wantError: `last role "replica"`},
+		{name: "scheduled switchover does not wait", scheduled: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			master := &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "acid-test-cluster-0", Namespace: "default"},
+				Status:     v1.PodStatus{PodIP: "192.0.2.1"},
+			}
+			replica := &v1.Pod{ObjectMeta: metav1.ObjectMeta{
+				Name: "acid-test-cluster-1", Namespace: "default", Labels: map[string]string{"spilo-role": "replica"},
+			}}
+			candidate := spec.NamespacedName{Namespace: replica.Namespace, Name: replica.Name}
+			client := k8sfake.NewSimpleClientset(replica)
+			opConfig := config.Config{}
+			opConfig.PodRoleLabel = "spilo-role"
+			opConfig.ResourceCheckInterval = &metav1.Duration{Duration: time.Millisecond}
+			opConfig.PodLabelWaitTimeout = &metav1.Duration{Duration: 30 * time.Millisecond}
+			c := New(Config{OpConfig: opConfig}, k8sutil.KubernetesClient{PodsGetter: client.CoreV1()},
+				acidv1.Postgresql{}, logger, record.NewFakeRecorder(10))
+			mockClient := mocks.NewMockHTTPClient(gomock.NewController(t))
+			c.patroni = patroni.New(patroniLogger, mockClient)
+			mockClient.EXPECT().Do(gomock.Any()).DoAndReturn(func(*http.Request) (*http.Response, error) {
+				if tt.promote {
+					promoted := replica.DeepCopy()
+					promoted.Labels["spilo-role"] = "master"
+					if err := client.Tracker().Update(v1.SchemeGroupVersion.WithResource("pods"), promoted, replica.Namespace); err != nil {
+						t.Fatal(err)
+					}
+					if err := c.processPodEvent(PodEvent{PodName: types.NamespacedName(candidate), EventType: PodEventUpdate, CurPod: promoted}, false); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(""))}, nil
+			})
+			err := c.Switchover(master, candidate, tt.scheduled)
+			if tt.wantError == "" && err != nil {
+				t.Fatalf("switchover failed: %v", err)
+			}
+			if tt.wantError != "" && (err == nil || !strings.Contains(err.Error(), tt.wantError)) {
+				t.Fatalf("expected error containing %q, got %v", tt.wantError, err)
+			}
+			if tt.scheduled && len(client.Actions()) != 0 {
+				t.Fatalf("scheduled switchover unexpectedly checked pod state: %v", client.Actions())
+			}
+		})
 	}
 }
 
