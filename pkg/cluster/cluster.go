@@ -34,8 +34,10 @@ import (
 	policyv1 "k8s.io/api/policy/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
@@ -1886,11 +1888,6 @@ func (c *Cluster) getSwitchoverScheduleAtTime(now time.Time) string {
 func (c *Cluster) Switchover(curMaster *v1.Pod, candidate spec.NamespacedName, scheduled bool) error {
 	var err error
 
-	stopCh := make(chan struct{})
-	ch := c.registerPodSubscriber(candidate)
-	defer c.unregisterPodSubscriber(candidate)
-	defer close(stopCh)
-
 	var scheduled_at string
 	if scheduled {
 		scheduled_at = c.GetSwitchoverSchedule()
@@ -1907,9 +1904,22 @@ func (c *Cluster) Switchover(curMaster *v1.Pod, candidate spec.NamespacedName, s
 		}
 		c.logger.Debugf("successfully switched over from %q to %q", curMaster.Name, candidate)
 		c.eventRecorder.Eventf(c.GetReference(), v1.EventTypeNormal, "Switchover", "Successfully switched over from %q to %q", curMaster.Name, candidate)
-		_, err = c.waitForPodLabel(ch, stopCh, nil)
+		lastRole := ""
+		err = wait.PollUntilContextTimeout(context.TODO(), c.OpConfig.ResourceCheckInterval.Duration,
+			c.OpConfig.PodLabelWaitTimeout.Duration, true, func(ctx context.Context) (bool, error) {
+				pod, getErr := c.KubeClient.Pods(candidate.Namespace).Get(ctx, candidate.Name, metav1.GetOptions{})
+				if apierrors.IsNotFound(getErr) {
+					lastRole = "<pod not found>"
+					return false, nil
+				}
+				if getErr != nil {
+					return false, getErr
+				}
+				lastRole = pod.Labels[c.OpConfig.PodRoleLabel]
+				return pod.DeletionTimestamp == nil && PostgresRole(lastRole) == Master, nil
+			})
 		if err != nil {
-			err = fmt.Errorf("could not get master pod label: %v", err)
+			err = fmt.Errorf("could not confirm master pod label for %q (last role %q): %w", candidate, lastRole, err)
 		}
 	} else {
 		if scheduled {

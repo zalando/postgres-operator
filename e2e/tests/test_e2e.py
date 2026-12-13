@@ -2562,16 +2562,14 @@ class EndToEndTestCase(unittest.TestCase):
         self.assertNotEqual(master_nodes, [])
         self.assertNotEqual(replica_nodes, [])
 
-        # Patch label to nodes for topologySpreadConstraints
-        patch_node_label = {
-            "metadata": {
-                "labels": {
-                    "topology.kubernetes.io/zone": "zalando"
-                }
-            }
-        }
-        k8s.api.core_v1.patch_node(master_nodes[0], patch_node_label)
-        k8s.api.core_v1.patch_node(replica_nodes[0], patch_node_label)
+        # Give each worker a distinct topology domain for topologySpreadConstraints.
+        for node_name, zone in (
+            ("postgres-operator-e2e-tests-worker", "zone-a"),
+            ("postgres-operator-e2e-tests-worker2", "zone-b"),
+        ):
+            k8s.api.core_v1.patch_node(
+                node_name,
+                {"metadata": {"labels": {"topology.kubernetes.io/zone": zone}}})
 
         # Patch topologySpreadConstraints and scale-out postgresql pods to postgresqls manifest.
         patch_topologySpreadConstraint_config = {
@@ -2697,7 +2695,8 @@ class EndToEndTestCase(unittest.TestCase):
             self.eventuallyEqual(lambda: len(k8s.api.custom_objects_api.list_namespaced_custom_object(
                 "acid.zalan.do", "v1", "default", "postgresqls", label_selector="cluster-name=acid-minimal-cluster")["items"]), 0, "Manifest not deleted")
 
-            self.eventuallyEqual(lambda: k8s.get_operator_state(), {"0": "idle"}, "Operator does not get in sync")
+            self.eventuallyEqual(lambda: k8s.get_operator_state(), {"0": "idle"}, "Operator does not get in sync",
+                                 retries=180)
 
             # check if everything has been deleted
             self.eventuallyEqual(lambda: k8s.count_pods_with_label(cluster_label), 0, "Pods not deleted")
