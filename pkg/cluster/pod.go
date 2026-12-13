@@ -141,9 +141,9 @@ func (c *Cluster) deletePod(podName spec.NamespacedName) error {
 		return err
 	}
 
-	return retryutil.Retry(c.OpConfig.ResourceCheckInterval.Duration, c.OpConfig.PodDeletionWaitTimeout.Duration,
-		func() (bool, error) {
-			_, err := c.KubeClient.Pods(podName.Namespace).Get(context.TODO(), podName.Name, metav1.GetOptions{})
+	return wait.PollUntilContextTimeout(context.TODO(), c.OpConfig.ResourceCheckInterval.Duration, c.OpConfig.PodDeletionWaitTimeout.Duration, true,
+		func(ctx context.Context) (bool, error) {
+			_, err := c.KubeClient.Pods(podName.Namespace).Get(ctx, podName.Name, metav1.GetOptions{})
 			if k8sutil.ResourceNotFound(err) {
 				return true, nil
 			}

@@ -59,10 +59,12 @@ func TestDeletePodWaitsForDeletion(t *testing.T) {
 		getError    error
 		present     bool
 		delayed     bool
+		shortWait   bool
 		wantError   bool
 	}{
 		{name: "already deleted"},
 		{name: "eventual deletion", present: true, delayed: true},
+		{name: "timeout shorter than interval", present: true, shortWait: true},
 		{name: "waiting times out", present: true, wantError: true},
 		{name: "delete fails", present: true, deleteError: fmt.Errorf("delete failed"), wantError: true},
 		{name: "read fails", present: true, getError: fmt.Errorf("read failed"), wantError: true},
@@ -74,9 +76,11 @@ func TestDeletePodWaitsForDeletion(t *testing.T) {
 					&v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: podName.Name, Namespace: podName.Namespace}}, metav1.CreateOptions{}); err != nil {
 					t.Fatal(err)
 				}
-				client.PrependReactor("delete", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
-					return true, nil, tt.deleteError
-				})
+				if !tt.shortWait {
+					client.PrependReactor("delete", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+						return true, nil, tt.deleteError
+					})
+				}
 			}
 			if tt.getError != nil {
 				client.PrependReactor("get", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
@@ -96,6 +100,9 @@ func TestDeletePodWaitsForDeletion(t *testing.T) {
 			opConfig := config.Config{}
 			opConfig.PodDeletionWaitTimeout = &metav1.Duration{Duration: 20 * time.Millisecond}
 			opConfig.ResourceCheckInterval = &metav1.Duration{Duration: time.Millisecond}
+			if tt.shortWait {
+				opConfig.ResourceCheckInterval.Duration = time.Second
+			}
 			c := New(Config{OpConfig: opConfig}, k8sutil.KubernetesClient{PodsGetter: client.CoreV1()},
 				acidv1.Postgresql{ObjectMeta: metav1.ObjectMeta{Name: "acid-test-cluster", Namespace: podName.Namespace}}, logger, record.NewFakeRecorder(2))
 			err := c.deletePod(podName)
