@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,10 +24,372 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/watch"
+	informers "k8s.io/client-go/informers/core/v1"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
 )
+
+type testPodInformer struct {
+	cache.SharedIndexInformer
+	synced atomic.Bool
+}
+
+func (informer *testPodInformer) HasSynced() bool {
+	return informer.synced.Load()
+}
+
+func newTestPodInformer(t *testing.T, pods ...*v1.Pod) *testPodInformer {
+	t.Helper()
+	informer := &testPodInformer{SharedIndexInformer: cache.NewSharedIndexInformer(nil, &v1.Pod{}, 0, cache.Indexers{})}
+	informer.synced.Store(true)
+	for _, pod := range pods {
+		if err := informer.GetStore().Add(pod.DeepCopy()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return informer
+}
+
+func updateTestPodState(t *testing.T, c *Cluster, pod *v1.Pod, eventType PodEventType) {
+	t.Helper()
+	var err error
+	if eventType == PodEventDelete {
+		err = c.PodInformer.GetStore().Delete(pod)
+	} else {
+		err = c.PodInformer.GetStore().Update(pod.DeepCopy())
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.processPodEvent(PodEvent{PodName: types.NamespacedName{Namespace: pod.Namespace, Name: pod.Name}, EventType: eventType, CurPod: pod}, false); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func newPodWaitCluster(t *testing.T, pods ...*v1.Pod) *Cluster {
+	t.Helper()
+	opConfig := config.Config{}
+	opConfig.PodRoleLabel = "spilo-role"
+	opConfig.PodDeletionWaitTimeout = &metav1.Duration{Duration: 50 * time.Millisecond}
+	opConfig.PodLabelWaitTimeout = &metav1.Duration{Duration: 50 * time.Millisecond}
+	client := k8sfake.NewSimpleClientset()
+	for _, pod := range pods {
+		if err := client.Tracker().Add(pod.DeepCopy()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return New(Config{OpConfig: opConfig, PodInformer: newTestPodInformer(t, pods...)},
+		k8sutil.KubernetesClient{PodsGetter: client.CoreV1()}, acidv1.Postgresql{}, logger, record.NewFakeRecorder(10))
+}
+
+func TestPodWaitCurrentState(t *testing.T) {
+	name := spec.NamespacedName{Namespace: "default", Name: "acid-test-0"}
+	old := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: name.Namespace, Name: name.Name, UID: "old", Labels: map[string]string{"spilo-role": "replica"}}}
+	replacement := old.DeepCopy()
+	replacement.UID = "new"
+	replacement.Labels["spilo-role"] = "master"
+	masterRole := Master
+	for _, scenario := range []string{"before subscription", "before wait", "coalesced", "between waits", "between check and receive"} {
+		t.Run(scenario, func(t *testing.T) {
+			c := newPodWaitCluster(t, old)
+			if scenario == "before subscription" {
+				updateTestPodState(t, c, replacement, PodEventAdd)
+			}
+			subscriber := c.registerPodSubscriber(name)
+			defer c.unregisterPodSubscriber(subscriber)
+			switch scenario {
+			case "before wait":
+				updateTestPodState(t, c, replacement, PodEventAdd)
+			case "coalesced":
+				updateTestPodState(t, c, old, PodEventUpdate)
+				updateTestPodState(t, c, old, PodEventDelete)
+				updateTestPodState(t, c, replacement, PodEventAdd)
+				if len(subscriber.notify) != 1 {
+					t.Fatal("notifications were not coalesced")
+				}
+			case "between waits":
+				updateTestPodState(t, c, old, PodEventDelete)
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				defer cancel()
+				if err := c.waitForPodDeletion(ctx, subscriber, old.UID); err != nil {
+					t.Fatal(err)
+				}
+				updateTestPodState(t, c, replacement, PodEventAdd)
+			case "between check and receive":
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				defer cancel()
+				checks := 0
+				_, err := c.waitForPodState(ctx, subscriber, nil, func(pod *v1.Pod) bool {
+					checks++
+					if checks == 1 {
+						updateTestPodState(t, c, replacement, PodEventAdd)
+						return false
+					}
+					return pod != nil && pod.UID == replacement.UID
+				})
+				if err != nil || checks != 2 {
+					t.Fatalf("missed update between check and receive: checks=%d, error=%v", checks, err)
+				}
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			if err := c.waitForPodDeletion(ctx, subscriber, old.UID); err != nil {
+				t.Fatal(err)
+			}
+			pod, err := c.waitForPodLabel(subscriber, nil, &masterRole, old.UID)
+			if err != nil || pod.UID != replacement.UID {
+				t.Fatalf("expected labelled replacement, got pod=%v, error=%v", pod, err)
+			}
+			pod.Labels["spilo-role"] = "changed locally"
+			cached, _, _ := c.PodInformer.GetStore().GetByKey(name.String())
+			if cached.(*v1.Pod).Labels["spilo-role"] != "master" {
+				t.Fatal("wait returned a mutable informer-owned pod")
+			}
+		})
+	}
+}
+
+func TestPodWaitTimeouts(t *testing.T) {
+	name := spec.NamespacedName{Namespace: "default", Name: "acid-test-0"}
+	t.Run("empty cache must synchronize before confirming deletion", func(t *testing.T) {
+		c := newPodWaitCluster(t)
+		informer := c.PodInformer.(*testPodInformer)
+		informer.synced.Store(false)
+		subscriber := c.registerPodSubscriber(name)
+		defer c.unregisterPodSubscriber(subscriber)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancel()
+		if err := c.waitForPodDeletion(ctx, subscriber, "old"); err == nil {
+			t.Fatal("unsynchronized empty cache was treated as a deletion")
+		}
+		informer.synced.Store(true)
+		ctx, cancelSynced := context.WithTimeout(context.Background(), time.Second)
+		defer cancelSynced()
+		if err := c.waitForPodDeletion(ctx, subscriber, "old"); err != nil {
+			t.Fatalf("synchronized absence did not confirm deletion: %v", err)
+		}
+	})
+	for _, scenario := range []string{"replica is not master", "terminating", "terminating label", "original UID", "deleted label", "stale delete event", "unsynchronized", "cancelled"} {
+		t.Run(scenario, func(t *testing.T) {
+			pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: name.Namespace, Name: name.Name, UID: "old", Labels: map[string]string{"spilo-role": "master"}}}
+			if scenario == "replica is not master" {
+				pod.Labels["spilo-role"] = "replica"
+			}
+			if scenario == "terminating" || scenario == "terminating label" {
+				now := metav1.Now()
+				pod.DeletionTimestamp = &now
+			}
+			c := newPodWaitCluster(t, pod)
+			subscriber := c.registerPodSubscriber(name)
+			defer c.unregisterPodSubscriber(subscriber)
+			if scenario == "deleted label" {
+				updateTestPodState(t, c, pod, PodEventDelete)
+			}
+			if scenario == "stale delete event" {
+				if err := c.processPodEvent(PodEvent{PodName: types.NamespacedName(name), EventType: PodEventDelete, CurPod: pod}, false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if scenario == "unsynchronized" {
+				c.PodInformer.(*testPodInformer).synced.Store(false)
+			}
+			stopCh := make(chan struct{})
+			if scenario == "cancelled" {
+				close(stopCh)
+			}
+			start := time.Now()
+			var err error
+			if scenario == "stale delete event" || scenario == "terminating" || scenario == "unsynchronized" {
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+				defer cancel()
+				err = c.waitForPodDeletion(ctx, subscriber, pod.UID)
+			} else {
+				role := Master
+				var excluded types.UID
+				if scenario == "original UID" {
+					excluded = pod.UID
+				}
+				_, err = c.waitForPodLabel(subscriber, stopCh, &role, excluded)
+			}
+			if err == nil || time.Since(start) > time.Second {
+				t.Fatalf("expected a bounded failed wait, got %v after %v", err, time.Since(start))
+			}
+		})
+	}
+}
+
+func TestPodWaitConcurrentSubscribers(t *testing.T) {
+	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "acid-test-0", UID: "new", Labels: map[string]string{"spilo-role": "replica"}}}
+	c := newPodWaitCluster(t, pod)
+	c.OpConfig.PodLabelWaitTimeout.Duration = time.Second
+	name := spec.NamespacedName{Namespace: pod.Namespace, Name: pod.Name}
+	first := c.registerPodSubscriber(name)
+	second := c.registerPodSubscriber(name)
+	defer c.unregisterPodSubscriber(first)
+	defer c.unregisterPodSubscriber(second)
+	results := make(chan error, 2)
+	for _, subscriber := range []*podSubscription{first, second} {
+		go func(subscriber *podSubscription) {
+			role := Master
+			_, err := c.waitForPodLabel(subscriber, nil, &role, "")
+			results <- err
+		}(subscriber)
+	}
+	var workers sync.WaitGroup
+	for worker := 0; worker < 4; worker++ {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			for iteration := 0; iteration < 100; iteration++ {
+				subscriber := c.registerPodSubscriber(name)
+				_ = c.processPodEvent(PodEvent{PodName: types.NamespacedName(name)}, false)
+				c.unregisterPodSubscriber(subscriber)
+			}
+		}()
+	}
+	promoted := pod.DeepCopy()
+	promoted.Labels["spilo-role"] = "master"
+	updateTestPodState(t, c, promoted, PodEventUpdate)
+	for result := 0; result < 2; result++ {
+		if err := <-results; err != nil {
+			t.Fatal(err)
+		}
+	}
+	workers.Wait()
+}
+
+func TestPodCleanupCurrentState(t *testing.T) {
+	name := spec.NamespacedName{Namespace: "default", Name: "acid-test-0"}
+	t.Run("UID guarded deletion races with NotFound", func(t *testing.T) {
+		old := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: name.Namespace, Name: name.Name, UID: "old"}}
+		client := k8sfake.NewSimpleClientset(old)
+		c := newPodWaitCluster(t, old)
+		c.KubeClient.PodsGetter = client.CoreV1()
+		client.PrependReactor("delete", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			options := action.(k8stesting.DeleteAction).GetDeleteOptions()
+			if options.Preconditions == nil || options.Preconditions.UID == nil || *options.Preconditions.UID != old.UID {
+				t.Fatal("cleanup did not guard the original UID")
+			}
+			updateTestPodState(t, c, old, PodEventDelete)
+			return true, nil, apierrors.NewNotFound(schema.GroupResource{Resource: "pods"}, name.Name)
+		})
+		if err := c.deletePod(name); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("already deleted", func(t *testing.T) {
+		c := newPodWaitCluster(t)
+		if err := c.deletePod(name); err != nil {
+			t.Fatal(err)
+		}
+		if len(c.podSubscribers) != 0 {
+			t.Fatal("cleanup leaked a subscription")
+		}
+	})
+	t.Run("terminating pod replaced", func(t *testing.T) {
+		now := metav1.Now()
+		old := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: name.Namespace, Name: name.Name, UID: "old", DeletionTimestamp: &now}}
+		c := newPodWaitCluster(t, old)
+		replacement := old.DeepCopy()
+		replacement.UID = "new"
+		replacement.DeletionTimestamp = nil
+		updateTestPodState(t, c, replacement, PodEventAdd)
+		if err := c.deletePod(name); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("recreation of absent pod", func(t *testing.T) {
+		c := newPodWaitCluster(t)
+		pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: name.Namespace, Name: name.Name, UID: "new", Labels: map[string]string{"spilo-role": "replica"}}}
+		updateTestPodState(t, c, pod, PodEventAdd)
+		if got, err := c.recreatePod(name); err != nil || got.UID != pod.UID {
+			t.Fatalf("expected existing replacement: pod=%v, error=%v", got, err)
+		}
+	})
+}
+
+func TestPodWaitInformerReconnect(t *testing.T) {
+	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "acid-test-0", UID: "old"}}
+	client := k8sfake.NewSimpleClientset(pod)
+	watcher := watch.NewRaceFreeFake()
+	watchStarted := make(chan struct{})
+	var firstWatch sync.Once
+	client.PrependWatchReactor("pods", func(action k8stesting.Action) (bool, watch.Interface, error) {
+		handled := false
+		firstWatch.Do(func() {
+			handled = true
+			close(watchStarted)
+		})
+		if handled {
+			return true, watcher, nil
+		}
+		return false, nil, nil
+	})
+	c := newPodWaitCluster(t)
+	c.OpConfig.PodLabelWaitTimeout.Duration = 5 * time.Second
+	c.PodInformer = informers.NewPodInformer(client, pod.Namespace, 0, cache.Indexers{})
+	_, err := c.PodInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc: func(obj interface{}) {
+			_ = c.processPodEvent(PodEvent{PodName: types.NamespacedName{Namespace: pod.Namespace, Name: pod.Name}}, false)
+		},
+		UpdateFunc: func(prev, cur interface{}) {
+			_ = c.processPodEvent(PodEvent{PodName: types.NamespacedName{Namespace: pod.Namespace, Name: pod.Name}}, false)
+		},
+		DeleteFunc: func(obj interface{}) {
+			_ = c.processPodEvent(PodEvent{PodName: types.NamespacedName{Namespace: pod.Namespace, Name: pod.Name}}, false)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stopCh := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.PodInformer.Run(stopCh)
+	}()
+	t.Cleanup(func() { close(stopCh); <-done })
+	subscriber := c.registerPodSubscriber(spec.NamespacedName{Namespace: pod.Namespace, Name: pod.Name})
+	defer c.unregisterPodSubscriber(subscriber)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if !cache.WaitForCacheSync(ctx.Done(), c.PodInformer.HasSynced) {
+		t.Fatal("informer did not synchronize")
+	}
+	select {
+	case <-watchStarted:
+	case <-ctx.Done():
+		t.Fatal("watch did not start")
+	}
+	result := make(chan error, 1)
+	go func() {
+		role := Master
+		got, err := c.waitForPodLabel(subscriber, nil, &role, pod.UID)
+		if err == nil && got.UID != "new" {
+			err = fmt.Errorf("returned old pod after reconnect")
+		}
+		result <- err
+	}()
+	resource := v1.SchemeGroupVersion.WithResource("pods")
+	if err := client.Tracker().Delete(resource, pod.Namespace, pod.Name); err != nil {
+		t.Fatal(err)
+	}
+	replacement := pod.DeepCopy()
+	replacement.UID = "new"
+	replacement.Labels = map[string]string{"spilo-role": "master"}
+	if err := client.Tracker().Create(resource, replacement, pod.Namespace); err != nil {
+		t.Fatal(err)
+	}
+	watcher.Error(&metav1.Status{Status: metav1.StatusFailure, Reason: metav1.StatusReasonExpired, Code: 410})
+	watcher.Stop()
+	if err := <-result; err != nil {
+		t.Fatalf("wait did not reconcile relisted replacement: %v", err)
+	}
+}
 
 func TestMigrateSingleMasterPod(t *testing.T) {
 	for _, tt := range []struct {
@@ -46,6 +410,7 @@ func TestMigrateSingleMasterPod(t *testing.T) {
 				Status:     v1.PodStatus{PodIP: "192.0.2.1"},
 			}
 			newPod := oldPod.DeepCopy()
+			newPod.UID = "new"
 			newPod.Spec.NodeName = tt.newNode
 			newPod.Status.PodIP = "192.0.2.2"
 			client := k8sfake.NewSimpleClientset(oldPod,
@@ -56,7 +421,7 @@ func TestMigrateSingleMasterPod(t *testing.T) {
 			opConfig.PodRoleLabel = "spilo-role"
 			opConfig.PodDeletionWaitTimeout = &metav1.Duration{Duration: time.Second}
 			opConfig.PodLabelWaitTimeout = &metav1.Duration{Duration: time.Second}
-			c := New(Config{OpConfig: opConfig}, k8sutil.KubernetesClient{PodsGetter: client.CoreV1(), NodesGetter: client.CoreV1()},
+			c := New(Config{OpConfig: opConfig, PodInformer: newTestPodInformer(t, oldPod)}, k8sutil.KubernetesClient{PodsGetter: client.CoreV1(), NodesGetter: client.CoreV1()},
 				acidv1.Postgresql{ObjectMeta: metav1.ObjectMeta{Name: "acid-test-cluster", Namespace: podName.Namespace}}, logger, record.NewFakeRecorder(2))
 			replicas := int32(1)
 			c.Statefulset = &appsv1.StatefulSet{Spec: appsv1.StatefulSetSpec{Replicas: &replicas}}
@@ -76,11 +441,8 @@ func TestMigrateSingleMasterPod(t *testing.T) {
 				if tt.deleteError != nil {
 					return true, nil, tt.deleteError
 				}
-				ch := c.podSubscribers[podName]
-				go func() {
-					ch <- PodEvent{EventType: PodEventDelete, PrevPod: oldPod}
-					ch <- PodEvent{EventType: PodEventAdd, CurPod: newPod}
-				}()
+				updateTestPodState(t, c, oldPod, PodEventDelete)
+				updateTestPodState(t, c, newPod, PodEventAdd)
 				return true, nil, nil
 			})
 			err := c.MigrateMasterPod(podName)
@@ -157,7 +519,7 @@ func TestMigrateMasterPodWithReplica(t *testing.T) {
 	opConfig.PodLabelWaitTimeout = &metav1.Duration{Duration: time.Second}
 	opConfig.PatroniAPICheckInterval = &metav1.Duration{Duration: time.Millisecond}
 	opConfig.PatroniAPICheckTimeout = &metav1.Duration{Duration: time.Second}
-	c := New(Config{OpConfig: opConfig}, k8sutil.KubernetesClient{PodsGetter: client.CoreV1(), NodesGetter: client.CoreV1()},
+	c := New(Config{OpConfig: opConfig, PodInformer: newTestPodInformer(t, master, replica)}, k8sutil.KubernetesClient{PodsGetter: client.CoreV1(), NodesGetter: client.CoreV1()},
 		acidv1.Postgresql{ObjectMeta: metav1.ObjectMeta{Name: "acid-test-cluster", Namespace: podName.Namespace}}, logger, record.NewFakeRecorder(2))
 	replicas := int32(2)
 	c.Statefulset = &appsv1.StatefulSet{Spec: appsv1.StatefulSetSpec{Replicas: &replicas}}
@@ -179,10 +541,9 @@ func TestMigrateMasterPodWithReplica(t *testing.T) {
 		if req.Method != http.MethodPost || req.URL.String() != "http://192.0.2.1:8008/switchover" || !strings.Contains(string(body), `"member":"acid-test-cluster-1"`) {
 			t.Fatalf("unexpected switchover: %s %s %s", req.Method, req.URL, body)
 		}
-		ch := c.podSubscribers[spec.NamespacedName{Namespace: replica.Namespace, Name: replica.Name}]
 		promoted := replica.DeepCopy()
 		promoted.Labels["spilo-role"] = "master"
-		go func() { ch <- PodEvent{EventType: PodEventUpdate, CurPod: promoted} }()
+		updateTestPodState(t, c, promoted, PodEventUpdate)
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(""))}, nil
 	})
 	if err := c.MigrateMasterPod(podName); err != nil {
