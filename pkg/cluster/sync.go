@@ -100,7 +100,8 @@ func (c *Cluster) Sync(newSpec *acidv1.Postgresql) error {
 	}
 
 	if err = c.syncPodServiceAccount(); err != nil {
-		c.logger.Errorf("could not sync pod service account: %v", err)
+		err = fmt.Errorf("could not sync pod service account: %v", err)
+		return err
 	}
 
 	if err = c.syncStatefulSet(); err != nil {
@@ -1004,15 +1005,11 @@ func (c *Cluster) checkAndSetGlobalPostgreSQLConfiguration(pod *v1.Pod, effectiv
 	}
 
 	slotsToSet := make(map[string]interface{})
-	// check if there is any slot deletion
-	for slotName, effectiveSlot := range c.replicationSlots {
-		if desiredSlot, exists := desiredPatroniConfig.Slots[slotName]; exists {
-			if reflect.DeepEqual(effectiveSlot, desiredSlot) {
-				continue
-			}
+	// Keep tracking removed slots until Patroni accepts the deletion.
+	for slotName := range c.replicationSlots {
+		if _, desired := desiredPatroniConfig.Slots[slotName]; !desired {
+			slotsToSet[slotName] = nil
 		}
-		slotsToSet[slotName] = nil
-		delete(c.replicationSlots, slotName)
 	}
 	// check if specified slots exist in config and if they differ
 	for slotName, desiredSlot := range desiredPatroniConfig.Slots {
@@ -1078,6 +1075,11 @@ func (c *Cluster) checkAndSetGlobalPostgreSQLConfiguration(pod *v1.Pod, effectiv
 		podName, configToSetJson)
 	if err = c.patroni.SetConfig(pod, configToSet); err != nil {
 		return configPatched, requiresMasterRestart, fmt.Errorf("could not patch postgres parameters within pod %s: %v", podName, err)
+	}
+	for slotName, slot := range slotsToSet {
+		if slot == nil {
+			delete(c.replicationSlots, slotName)
+		}
 	}
 	configPatched = true
 
