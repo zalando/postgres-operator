@@ -46,15 +46,15 @@ const (
 	createExtensionSQL      = `CREATE EXTENSION IF NOT EXISTS "%s" SCHEMA "%s"`
 	alterExtensionSQL       = `ALTER EXTENSION "%s" SET SCHEMA "%s"`
 
-	getPublicationsSQL = `SELECT p.pubname, COALESCE(string_agg(pt.schemaname || '.' || pt.tablename, ', ' ORDER BY pt.schemaname, pt.tablename), '') AS pubtables
+	getPublicationsSQL = `SELECT p.pubname, COALESCE(string_agg('"' || replace(pt.schemaname::text, '"', '""') || '"."' || replace(pt.tablename::text, '"', '""') || '"', ', ' ORDER BY pt.schemaname, pt.tablename), '') AS pubtables
 	        FROM pg_publication p
 			LEFT JOIN pg_publication_tables pt ON pt.pubname = p.pubname
 			WHERE p.pubowner = 'postgres'::regrole
 			AND p.pubname LIKE 'fes_%'
 			GROUP BY p.pubname;`
-	createPublicationSQL = `CREATE PUBLICATION "%s" FOR TABLE %s WITH (publish = 'insert, update');`
-	alterPublicationSQL  = `ALTER PUBLICATION "%s" SET TABLE %s;`
-	dropPublicationSQL   = `DROP PUBLICATION "%s";`
+	createPublicationSQL = `CREATE PUBLICATION %s FOR TABLE %s WITH (publish = 'insert, update');`
+	alterPublicationSQL  = `ALTER PUBLICATION %s SET TABLE %s;`
+	dropPublicationSQL   = `DROP PUBLICATION %s;`
 
 	globalDefaultPrivilegesSQL = `SET ROLE TO "%s";
 			ALTER DEFAULT PRIVILEGES GRANT USAGE ON SCHEMAS TO "%s","%s";
@@ -676,7 +676,7 @@ func (c *Cluster) getPublications() (publications map[string]string, err error) 
 
 func (c *Cluster) executeDropPublication(pubName string) error {
 	c.logger.Infof("dropping publication %q", pubName)
-	if _, err := c.pgDb.Exec(fmt.Sprintf(dropPublicationSQL, pubName)); err != nil {
+	if _, err := c.pgDb.Exec(fmt.Sprintf(dropPublicationSQL, pq.QuoteIdentifier(pubName))); err != nil {
 		return fmt.Errorf("could not execute drop publication: %v", err)
 	}
 	return nil
@@ -699,18 +699,32 @@ func (c *Cluster) executeAlterPublication(pubName, tableList string) error {
 func (c *Cluster) execCreateOrAlterPublication(pubName, tableList, statement, doing, operation string) error {
 
 	c.logger.Debugf("%s %q with table list %q", doing, pubName, tableList)
-	if _, err := c.pgDb.Exec(fmt.Sprintf(statement, pubName, tableList)); err != nil {
+	if _, err := c.pgDb.Exec(fmt.Sprintf(statement, pq.QuoteIdentifier(pubName), tableList)); err != nil {
 		return fmt.Errorf("could not execute %s: %v", operation, err)
 	}
 
 	return nil
 }
 
+func renderConnectionPoolerLookupSQL(poolerSchema, poolerUser string) (string, error) {
+	var stmtBytes bytes.Buffer
+
+	templater := template.Must(template.New("sql").Parse(connectionPoolerLookup))
+	params := TemplateParams{
+		"pooler_schema": pq.QuoteIdentifier(poolerSchema),
+		"pooler_user":   pq.QuoteIdentifier(poolerUser),
+	}
+
+	if err := templater.Execute(&stmtBytes, params); err != nil {
+		return "", fmt.Errorf("could not prepare sql statement %+v: %v", params, err)
+	}
+
+	return stmtBytes.String(), nil
+}
+
 // Creates a connection pool credentials lookup function in every database to
 // perform remote authentication.
 func (c *Cluster) installLookupFunction(poolerSchema, poolerUser string) error {
-	var stmtBytes bytes.Buffer
-
 	c.logger.Info("Installing lookup function")
 
 	// Open a new connection if not yet done. This connection will be used only
@@ -744,15 +758,9 @@ func (c *Cluster) installLookupFunction(poolerSchema, poolerUser string) error {
 		c.logger.Errorf("could not close database connection: %v", err)
 	}
 
-	templater := template.Must(template.New("sql").Parse(connectionPoolerLookup))
-	params := TemplateParams{
-		"pooler_schema": poolerSchema,
-		"pooler_user":   poolerUser,
-	}
-
-	if err := templater.Execute(&stmtBytes, params); err != nil {
-		msg := "could not prepare sql statement %+v: %v"
-		return fmt.Errorf(msg, params, err)
+	stmt, err := renderConnectionPoolerLookupSQL(poolerSchema, poolerUser)
+	if err != nil {
+		return err
 	}
 
 	for dbname := range currentDatabases {
@@ -785,9 +793,9 @@ func (c *Cluster) installLookupFunction(poolerSchema, poolerUser string) error {
 					}
 				}()
 
-				if _, err = c.pgDb.Exec(stmtBytes.String()); err != nil {
+				if _, err = c.pgDb.Exec(stmt); err != nil {
 					msg := fmt.Errorf("could not execute sql statement %s: %v",
-						stmtBytes.String(), err)
+						stmt, err)
 					return false, msg
 				}
 
@@ -796,7 +804,7 @@ func (c *Cluster) installLookupFunction(poolerSchema, poolerUser string) error {
 
 		if execErr != nil {
 			c.logger.Errorf("could not execute after retries %s: %v",
-				stmtBytes.String(), err)
+				stmt, err)
 			// process other databases
 			failedDatabases = append(failedDatabases, dbname)
 			continue
