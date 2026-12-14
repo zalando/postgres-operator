@@ -3,12 +3,16 @@ package controller
 import (
 	"fmt"
 	"reflect"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	acidv1 "github.com/zalando/postgres-operator/v2/pkg/apis/acid.zalan.do/v1"
 	"github.com/zalando/postgres-operator/v2/pkg/spec"
+	"github.com/zalando/postgres-operator/v2/pkg/util/ringlog"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/cache"
 )
 
@@ -166,6 +170,83 @@ func newPostgresqlTestControllerWithQueues() *Controller {
 	c.clusterEventStores = []cache.Store{cache.NewStore(keyFn)}
 	c.clusterEventQueues = []*cache.FIFO{cache.NewFIFO(keyFn)}
 	return c
+}
+
+type startupTestPodInformer struct {
+	cache.SharedIndexInformer
+	started chan struct{}
+	synced  atomic.Bool
+}
+
+func (i *startupTestPodInformer) Run(stopCh <-chan struct{}) {
+	close(i.started)
+	<-stopCh
+}
+
+func (i *startupTestPodInformer) HasSynced() bool {
+	return i.synced.Load()
+}
+
+func TestInitialClusterWorkersWaitForPodInformerSync(t *testing.T) {
+	c := newPostgresqlTestControllerWithQueues()
+	c.workerLogs = make(map[uint32]ringlog.RingLogger)
+	informer := &startupTestPodInformer{started: make(chan struct{})}
+	c.podInformer = informer
+
+	for i := 0; i < 2; i++ {
+		pg := &acidv1.Postgresql{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      fmt.Sprintf("acid-test-%d", i),
+				Namespace: "default",
+				UID:       types.UID(fmt.Sprintf("uid-%d", i)),
+			},
+		}
+		event := ClusterEvent{EventType: EventDelete, UID: pg.UID, OldSpec: pg}
+		if err := c.clusterEventStores[0].Add(event); err != nil {
+			t.Fatal(err)
+		}
+		if err := (*c.clusterEventQueues[0]).Add(event); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	stopCh := make(chan struct{})
+	var wg sync.WaitGroup
+	started := make(chan bool, 1)
+	go func() {
+		started <- c.startPodInformerAndWorkers(stopCh, &wg)
+	}()
+	defer func() {
+		close(stopCh)
+		wg.Wait()
+	}()
+
+	select {
+	case <-informer.started:
+	case <-time.After(time.Second):
+		t.Fatal("pod informer did not start")
+	}
+	if got := len(c.clusterEventStores[0].List()); got != 2 {
+		t.Fatalf("cluster events were processed before the pod informer synced: %d remain", got)
+	}
+
+	informer.synced.Store(true)
+	select {
+	case ok := <-started:
+		if !ok {
+			t.Fatal("pod informer synchronization was not completed")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("startup did not continue after the pod informer synced")
+	}
+
+	deadline := time.Now().Add(time.Second)
+	for len(c.clusterEventStores[0].List()) != 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if got := len(c.clusterEventStores[0].List()); got != 0 {
+		t.Fatalf("worker did not process both queued cluster events after informer sync: %d remain", got)
+	}
 }
 
 func testPostgresqlOwnedBy(controller string) *acidv1.Postgresql {
