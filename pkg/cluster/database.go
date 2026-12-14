@@ -30,7 +30,8 @@ const (
 
 	getUsersForRetention = `SELECT r.rolname, right(r.rolname, 6) AS roldatesuffix
 	        FROM pg_roles r
-	        JOIN unnest($1::text[]) AS u(name) ON r.rolname LIKE u.name || '%'
+	        JOIN unnest($1::text[]) AS u(name) ON length(r.rolname) = length(u.name) + 6
+			AND left(r.rolname, length(u.name)) = u.name
 			AND right(r.rolname, 6) ~ '^[0-9\.]+$'
 			ORDER BY 1;`
 
