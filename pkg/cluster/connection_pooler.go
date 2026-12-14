@@ -480,6 +480,12 @@ func (c *Cluster) generateConnectionPoolerPodTemplate(role PostgresRole) (
 		},
 	}
 
+	// the constraints from the manifest are generated with the pooler's own
+	// labels, otherwise the selectors wouldn't match the pooler pods
+	podTemplate.Spec.TopologySpreadConstraints = generateTopologySpreadConstraints(
+		labels.Set(podTemplate.Labels),
+		spec.TopologySpreadConstraints)
+
 	nodeAffinity := c.nodeAffinity(c.OpConfig.NodeReadinessLabel, spec.NodeAffinity)
 	if c.OpConfig.EnablePodAntiAffinity {
 		labelsSet := labels.Set(c.connectionPoolerLabels(role, false).MatchLabels)
@@ -838,6 +844,31 @@ func patchConnectionPoolerAnnotations(KubeClient k8sutil.KubernetesClient, deplo
 	}
 	return result, nil
 
+}
+
+// patchConnectionPoolerTopologySpreadConstraints updates topologySpreadConstraints
+// of the connection pooler's pod template. Unlike a merge patch of the whole
+// generated deployment spec it also removes the constraints when they are gone
+// from the manifest.
+func patchConnectionPoolerTopologySpreadConstraints(KubeClient k8sutil.KubernetesClient, deployment *appsv1.Deployment, constraints []v1.TopologySpreadConstraint) (*appsv1.Deployment, error) {
+	// nil constraints are marshalled as null, which removes the field
+	constraintsJSON, err := json.Marshal(constraints)
+	if err != nil {
+		return nil, fmt.Errorf("could not marshal topologySpreadConstraints: %v", err)
+	}
+	patchData := fmt.Sprintf(`{"spec":{"template":{"spec":{"topologySpreadConstraints":%s}}}}`, constraintsJSON)
+
+	result, err := KubeClient.Deployments(deployment.Namespace).Patch(
+		context.TODO(),
+		deployment.Name,
+		types.MergePatchType,
+		[]byte(patchData),
+		metav1.PatchOptions{},
+		"")
+	if err != nil {
+		return nil, fmt.Errorf("could not patch connection pooler topologySpreadConstraints %s: %v", patchData, err)
+	}
+	return result, nil
 }
 
 // Test if two connection pooler configuration needs to be synced. For simplicity
@@ -1234,6 +1265,19 @@ func (c *Cluster) syncConnectionPoolerWorker(oldSpec, newSpec *acidv1.Postgresql
 
 		defaultsSync, defaultsReason := c.needSyncConnectionPoolerDefaults(&c.Config, newConnectionPooler, deployment)
 		syncReason = append(syncReason, defaultsReason...)
+
+		expectedTopologySpreadConstraints := generateTopologySpreadConstraints(
+			labels.Set(c.connectionPoolerLabels(role, true).MatchLabels), c.Spec.TopologySpreadConstraints)
+		if !reflect.DeepEqual(deployment.Spec.Template.Spec.TopologySpreadConstraints, expectedTopologySpreadConstraints) {
+			c.logger.Infof("update connection pooler deployment %s, reason: new connection pooler's pod topologySpreadConstraints do not match the current ones",
+				c.connectionPoolerName(role))
+
+			deployment, err = patchConnectionPoolerTopologySpreadConstraints(c.KubeClient, deployment, expectedTopologySpreadConstraints)
+			if err != nil {
+				return syncReason, err
+			}
+			c.ConnectionPooler[role].Deployment = deployment
+		}
 
 		if specSync || defaultsSync || updateDeployment {
 			c.logger.Infof("update connection pooler deployment %s, reason: %+v",
