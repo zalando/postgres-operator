@@ -473,6 +473,93 @@ func TestHasSlotsInSync(t *testing.T) {
 	}
 }
 
+func TestGetPublicationChanges(t *testing.T) {
+	streamSlot := map[string]string{
+		"database": dbName,
+		"plugin":   constants.EventStreamSourcePluginType,
+		"type":     "logical",
+	}
+	customSlotName := "my_custom_slot"
+	customSlot := map[string]string{
+		"database": dbName,
+		"plugin":   "pgoutput",
+		"type":     "logical",
+	}
+	streamTables := map[string]acidv1.StreamTable{
+		"data.bar": {EventType: "stream-type-a"},
+		"test1":    {EventType: "stream-type-b"},
+	}
+
+	tests := []struct {
+		subTest             string
+		currentPublications map[string]string
+		databaseSlotsList   map[string]zalandov1.Slot
+		expectedCreate      map[string]string
+		expectedAlter       map[string]string
+		expectedDelete      []string
+		expectedSlotsToSync map[string]map[string]string
+	}{
+		{
+			subTest:             "create publication for new stream slot",
+			currentPublications: map[string]string{},
+			databaseSlotsList: map[string]zalandov1.Slot{
+				slotName: {Slot: streamSlot, Publication: streamTables},
+			},
+			expectedCreate:      map[string]string{slotName: "data.bar, public.test1"},
+			expectedAlter:       map[string]string{},
+			expectedDelete:      []string{},
+			expectedSlotsToSync: map[string]map[string]string{},
+		}, {
+			subTest:             "alter publication when stream tables changed",
+			currentPublications: map[string]string{slotName: "public.test1"},
+			databaseSlotsList: map[string]zalandov1.Slot{
+				slotName: {Slot: streamSlot, Publication: streamTables},
+			},
+			expectedCreate:      map[string]string{},
+			expectedAlter:       map[string]string{slotName: "data.bar, public.test1"},
+			expectedDelete:      []string{},
+			expectedSlotsToSync: map[string]map[string]string{},
+		}, {
+			subTest:             "drop publication without slot",
+			currentPublications: map[string]string{slotName: "public.test1"},
+			databaseSlotsList:   map[string]zalandov1.Slot{},
+			expectedCreate:      map[string]string{},
+			expectedAlter:       map[string]string{},
+			expectedDelete:      []string{slotName},
+			expectedSlotsToSync: map[string]map[string]string{},
+		}, {
+			subTest:             "keep existing publication of slot without stream tables",
+			currentPublications: map[string]string{slotName: "public.test1"},
+			databaseSlotsList: map[string]zalandov1.Slot{
+				slotName: {Slot: streamSlot, Publication: map[string]acidv1.StreamTable{}},
+			},
+			expectedCreate:      map[string]string{},
+			expectedAlter:       map[string]string{},
+			expectedDelete:      []string{},
+			expectedSlotsToSync: map[string]map[string]string{slotName: streamSlot},
+		}, {
+			subTest:             "no publication for standalone slot without stream tables",
+			currentPublications: map[string]string{},
+			databaseSlotsList: map[string]zalandov1.Slot{
+				customSlotName: {Slot: customSlot, Publication: map[string]acidv1.StreamTable{}},
+			},
+			expectedCreate:      map[string]string{},
+			expectedAlter:       map[string]string{},
+			expectedDelete:      []string{},
+			expectedSlotsToSync: map[string]map[string]string{customSlotName: customSlot},
+		},
+	}
+
+	for _, tt := range tests {
+		slotsToSync := make(map[string]map[string]string)
+		createPublications, alterPublications, deletePublications := getPublicationChanges(tt.currentPublications, tt.databaseSlotsList, &slotsToSync)
+		assert.Equalf(t, tt.expectedCreate, createPublications, "%s: unexpected publications to create", tt.subTest)
+		assert.Equalf(t, tt.expectedAlter, alterPublications, "%s: unexpected publications to alter", tt.subTest)
+		assert.Equalf(t, tt.expectedDelete, deletePublications, "%s: unexpected publications to drop", tt.subTest)
+		assert.Equalf(t, tt.expectedSlotsToSync, slotsToSync, "%s: unexpected slots to sync", tt.subTest)
+	}
+}
+
 func TestGenerateFabricEventStream(t *testing.T) {
 	cluster.Name = clusterName
 	cluster.Namespace = namespace
