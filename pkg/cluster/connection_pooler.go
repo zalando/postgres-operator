@@ -89,6 +89,19 @@ func (c *Cluster) needConnectionPoolerUser(oldSpec, newSpec *acidv1.PostgresSpec
 			c.poolerUser(oldSpec) != c.poolerUser(newSpec))
 }
 
+func (c *Cluster) connectionPoolerLookupConfig(spec *acidv1.PostgresSpec) (string, string) {
+	specSchema := ""
+	specUser := ""
+
+	if spec.ConnectionPooler != nil {
+		specSchema = spec.ConnectionPooler.Schema
+		specUser = spec.ConnectionPooler.User
+	}
+
+	return util.Coalesce(specSchema, c.OpConfig.ConnectionPooler.Schema),
+		util.Coalesce(specUser, c.OpConfig.ConnectionPooler.User)
+}
+
 func (c *Cluster) poolerUser(spec *acidv1.PostgresSpec) string {
 	connectionPoolerSpec := spec.ConnectionPooler
 	if connectionPoolerSpec == nil {
@@ -1014,6 +1027,10 @@ func (c *Cluster) syncConnectionPooler(oldSpec, newSpec *acidv1.Postgresql, Look
 
 	logPoolerEssentials(c.logger, oldSpec, newSpec)
 
+	oldSchema, oldUser := c.connectionPoolerLookupConfig(&oldSpec.Spec)
+	newSchema, newUser := c.connectionPoolerLookupConfig(&newSpec.Spec)
+	lookupConfigChanged := oldSchema != newSchema || oldUser != newUser
+
 	// Check and perform the sync requirements for each of the roles.
 	for _, role := range [2]PostgresRole{Master, Replica} {
 
@@ -1041,6 +1058,10 @@ func (c *Cluster) syncConnectionPooler(oldSpec, newSpec *acidv1.Postgresql, Look
 		}
 
 		if connectionPoolerNeeded {
+			if lookupConfigChanged {
+				c.ConnectionPooler[role].LookupFunction = false
+			}
+
 			// Try to sync in any case. If we didn't needed connection pooler before,
 			// it means we want to create it. If it was already present, still sync
 			// since it could happen that there is no difference in specs, and all
@@ -1050,22 +1071,7 @@ func (c *Cluster) syncConnectionPooler(oldSpec, newSpec *acidv1.Postgresql, Look
 			// in this case also do not forget to install lookup function
 			// skip installation in standby clusters, since they are read-only
 			if !c.ConnectionPooler[role].LookupFunction && !isStandbyCluster(&newSpec.Spec) {
-				connectionPooler := c.Spec.ConnectionPooler
-				specSchema := ""
-				specUser := ""
-
-				if connectionPooler != nil {
-					specSchema = connectionPooler.Schema
-					specUser = connectionPooler.User
-				}
-
-				schema := util.Coalesce(
-					specSchema,
-					c.OpConfig.ConnectionPooler.Schema)
-
-				user := util.Coalesce(
-					specUser,
-					c.OpConfig.ConnectionPooler.User)
+				schema, user := c.connectionPoolerLookupConfig(&newSpec.Spec)
 
 				if err = LookupFunction(schema, user); err != nil {
 					return NoSync, err
