@@ -68,6 +68,30 @@ func newFakeK8sSyncSecretsClient() (k8sutil.KubernetesClient, *fake.Clientset) {
 	}, clientSet
 }
 
+func TestPodIsWithinDesiredReplicas(t *testing.T) {
+	cluster := &Cluster{Postgresql: acidv1.Postgresql{
+		ObjectMeta: metav1.ObjectMeta{Name: "acid-test-cluster"},
+	}}
+	tests := []struct {
+		name             string
+		podName          string
+		desiredReplicas  int32
+		shouldBeIncluded bool
+	}{
+		{name: "ordinal within desired replicas", podName: "acid-test-cluster-1", desiredReplicas: 2, shouldBeIncluded: true},
+		{name: "ordinal removed by scale down", podName: "acid-test-cluster-2", desiredReplicas: 2, shouldBeIncluded: false},
+		{name: "all pods removed by scale down to zero", podName: "acid-test-cluster-0", desiredReplicas: 0, shouldBeIncluded: false},
+		{name: "unknown pod name is retained", podName: "old-cluster-pod", desiredReplicas: 2, shouldBeIncluded: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: tt.podName}}
+			assert.Equal(t, tt.shouldBeIncluded, cluster.podIsWithinDesiredReplicas(pod, tt.desiredReplicas))
+		})
+	}
+}
+
 func TestSyncStatefulSetsAnnotations(t *testing.T) {
 	testName := "test syncing statefulsets annotations"
 	client, _ := newFakeK8sSyncClient()

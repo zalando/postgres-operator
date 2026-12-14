@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -17,8 +18,10 @@ import (
 	"github.com/zalando/postgres-operator/v2/pkg/util/patroni"
 	appsv1 "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/record"
@@ -38,7 +41,7 @@ func TestMigrateSingleMasterPod(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			podName := spec.NamespacedName{Namespace: "default", Name: "acid-test-cluster-0"}
 			oldPod := &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{Name: podName.Name, Namespace: podName.Namespace, Labels: map[string]string{"spilo-role": "master"}},
+				ObjectMeta: metav1.ObjectMeta{Name: podName.Name, Namespace: podName.Namespace, UID: "old", Labels: map[string]string{"spilo-role": "master"}},
 				Spec:       v1.PodSpec{NodeName: "old-node"},
 				Status:     v1.PodStatus{PodIP: "192.0.2.1"},
 			}
@@ -63,6 +66,13 @@ func TestMigrateSingleMasterPod(t *testing.T) {
 			deletions := 0
 			client.PrependReactor("delete", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
 				deletions++
+				options := action.(k8stesting.DeleteAction).GetDeleteOptions()
+				if options.Preconditions == nil || options.Preconditions.UID == nil || *options.Preconditions.UID != oldPod.UID {
+					t.Fatalf("delete did not require the original UID: %#v", options)
+				}
+				if options.PropagationPolicy == nil || *options.PropagationPolicy != metav1.DeletePropagationOrphan {
+					t.Fatalf("delete did not preserve the propagation policy: %#v", options)
+				}
 				if tt.deleteError != nil {
 					return true, nil, tt.deleteError
 				}
@@ -88,6 +98,41 @@ func TestMigrateSingleMasterPod(t *testing.T) {
 				t.Fatal("pod event subscription was not removed")
 			}
 		})
+	}
+}
+
+func TestRecreatePodDoesNotDeleteConcurrentReplacement(t *testing.T) {
+	podName := spec.NamespacedName{Namespace: "default", Name: "acid-test-cluster-0"}
+	oldPod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: podName.Name, Namespace: podName.Namespace, UID: "old"}}
+	replacement := oldPod.DeepCopy()
+	replacement.UID = "new"
+	client := k8sfake.NewSimpleClientset(oldPod)
+	opConfig := config.Config{}
+	opConfig.PodDeletionWaitTimeout = &metav1.Duration{Duration: 20 * time.Millisecond}
+	c := New(Config{OpConfig: opConfig}, k8sutil.KubernetesClient{PodsGetter: client.CoreV1()},
+		acidv1.Postgresql{}, logger, record.NewFakeRecorder(2))
+
+	client.PrependReactor("delete", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		resource := v1.SchemeGroupVersion.WithResource("pods")
+		if err := client.Tracker().Delete(resource, podName.Namespace, podName.Name); err != nil {
+			t.Fatal(err)
+		}
+		if err := client.Tracker().Create(resource, replacement, podName.Namespace); err != nil {
+			t.Fatal(err)
+		}
+		options := action.(k8stesting.DeleteAction).GetDeleteOptions()
+		if options.Preconditions != nil && options.Preconditions.UID != nil && *options.Preconditions.UID != replacement.UID {
+			return true, nil, apierrors.NewConflict(schema.GroupResource{Resource: "pods"}, podName.Name, fmt.Errorf("UID precondition failed"))
+		}
+		return false, nil, nil
+	})
+
+	if _, err := c.recreatePod(podName); !apierrors.IsConflict(err) {
+		t.Fatalf("expected a UID precondition conflict, got %v", err)
+	}
+	pod, err := client.CoreV1().Pods(podName.Namespace).Get(context.TODO(), podName.Name, metav1.GetOptions{})
+	if err != nil || pod.UID != replacement.UID {
+		t.Fatalf("replacement was not preserved: pod=%v, error=%v", pod, err)
 	}
 }
 

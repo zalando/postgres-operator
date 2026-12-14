@@ -551,6 +551,14 @@ func (c *Cluster) syncPodDisruptionBudgets(isUpdate bool) error {
 	return nil
 }
 
+func (c *Cluster) podIsWithinDesiredReplicas(pod *v1.Pod, desiredReplicas int32) bool {
+	ordinal, err := strconv.Atoi(strings.TrimPrefix(pod.Name, c.statefulSetName()+"-"))
+	if err != nil || ordinal < 0 {
+		return true
+	}
+	return int64(ordinal) < int64(desiredReplicas)
+}
+
 func (c *Cluster) syncStatefulSet() error {
 	var (
 		restartWait         uint32
@@ -604,6 +612,9 @@ func (c *Cluster) syncStatefulSet() error {
 		c.logger.Debug("syncing statefulsets")
 		// check if there are still pods with a rolling update annotation
 		for _, pod := range pods {
+			if !c.podIsWithinDesiredReplicas(&pod, *desiredSts.Spec.Replicas) {
+				continue
+			}
 			if rollingUpdateRequired := c.getRollingUpdateAnnotationFromPod(&pod); rollingUpdateRequired != "" {
 				c.logger.Debugf("found rolling update annotation %q on pod %q", rollingUpdateRequired, pod.Name)
 				podsToRecreate = append(podsToRecreate, pod)
@@ -668,6 +679,9 @@ func (c *Cluster) syncStatefulSet() error {
 					podsToRecreate = make([]v1.Pod, 0)
 					switchoverCandidates = make([]spec.NamespacedName, 0)
 					for _, pod := range pods {
+						if !c.podIsWithinDesiredReplicas(&pod, *desiredSts.Spec.Replicas) {
+							continue
+						}
 						if err = c.markRollingUpdateForPod(&pod, "pod changes"); err != nil {
 							return fmt.Errorf("updating rolling update annotation for pod %q failed: %v", pod.Name, err)
 						}
@@ -703,6 +717,9 @@ func (c *Cluster) syncStatefulSet() error {
 		// catching up on those pods is a rolling update, hence it waits for the maintenance window
 		if len(podsToRecreate) == 0 && !c.OpConfig.EnableLazySpiloUpgrade && c.isInMaintenanceWindow(c.Spec.MaintenanceWindows) {
 			for _, pod := range pods {
+				if !c.podIsWithinDesiredReplicas(&pod, *desiredSts.Spec.Replicas) {
+					continue
+				}
 				podImages := make(map[string]string)
 				for _, containers := range [][]v1.Container{pod.Spec.InitContainers, pod.Spec.Containers} {
 					for _, container := range containers {
