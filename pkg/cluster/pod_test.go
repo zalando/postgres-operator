@@ -22,8 +22,10 @@ import (
 	"github.com/zalando/postgres-operator/v2/pkg/util/patroni"
 	appsv1 "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/record"
@@ -139,10 +141,12 @@ func TestSyncStatefulSetAdmittedIRSA(t *testing.T) {
 		resetFailsOnce        bool
 		failurePatchFails     bool
 		markedCooldown        bool
+		scaleDown             bool
 		wantRotations         int
 		wantError             bool
 	}{
 		{name: "role to role", oldRole: "old", role: "new", replacementRole: "new", wantRotations: 1},
+		{name: "scale down excludes stale IRSA pod", oldRole: "old", role: "new", scaleDown: true},
 		{name: "primary role to role", oldRole: "old", role: "new", replacementRole: "new", podRole: "master", wantRotations: 1},
 		{name: "primary postpones for cooling replica", oldRole: "old", role: "new", replacementRole: "new", podRole: "master", coolingReplica: true, wantError: true},
 		{name: "non-running primary recovers with cooling replica", oldRole: "old", role: "new", replacementRole: "new", podRole: "master", coolingReplica: true, deadPrimary: true, wantRotations: 1},
@@ -175,9 +179,13 @@ func TestSyncStatefulSetAdmittedIRSA(t *testing.T) {
 			pg := acidv1.Postgresql{
 				ObjectMeta: metav1.ObjectMeta{Name: "acid-irsa", Namespace: "test"},
 				Spec: acidv1.PostgresSpec{
-					Volume:  acidv1.Volume{Size: "1Gi"},
-					Patroni: acidv1.Patroni{TTL: 30, LoopWait: 10, RetryTimeout: 10},
+					NumberOfInstances: 1,
+					Volume:            acidv1.Volume{Size: "1Gi"},
+					Patroni:           acidv1.Patroni{TTL: 30, LoopWait: 10, RetryTimeout: 10},
 				},
+			}
+			if tt.coolingReplica {
+				pg.Spec.NumberOfInstances = 2
 			}
 			client := k8sfake.NewSimpleClientset(&v1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{
 				Name: "postgres-pod", Namespace: "test", Annotations: map[string]string{
@@ -193,6 +201,7 @@ func TestSyncStatefulSetAdmittedIRSA(t *testing.T) {
 			}
 			cfg := Config{OpConfig: config.Config{
 				PodManagementPolicy: "ordered_ready", PodServiceAccountName: "postgres-pod", IRSARoleARN: tt.role,
+				MinInstances: -1, MaxInstances: -1,
 				PatroniAPICheckInterval: &metav1.Duration{Duration: time.Millisecond},
 				PatroniAPICheckTimeout:  &metav1.Duration{Duration: time.Millisecond},
 				Resources: config.Resources{
@@ -222,6 +231,9 @@ func TestSyncStatefulSetAdmittedIRSA(t *testing.T) {
 			}
 			statefulSet, err := c.generateStatefulSet(&c.Spec)
 			c.OpConfig.IRSARoleARN = tt.role
+			if tt.scaleDown {
+				c.Spec.NumberOfInstances = 0
+			}
 			if tt.defaultedTemplate && statefulSet != nil {
 				statefulSet.Spec.Template.Spec.DNSPolicy = v1.DNSClusterFirst
 				statefulSet.Annotations = map[string]string{"external.example/annotation": "old"}
@@ -598,7 +610,7 @@ func TestMigrateSinglePod(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			podName := spec.NamespacedName{Namespace: "default", Name: "acid-test-cluster-0"}
 			oldPod := &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{Name: podName.Name, Namespace: podName.Namespace, Labels: map[string]string{"spilo-role": "master"}},
+				ObjectMeta: metav1.ObjectMeta{Name: podName.Name, Namespace: podName.Namespace, UID: "old", Labels: map[string]string{"spilo-role": "master"}},
 				Spec:       v1.PodSpec{NodeName: "old-node"},
 				Status:     v1.PodStatus{PodIP: "192.0.2.1"},
 			}
@@ -642,6 +654,13 @@ func TestMigrateSinglePod(t *testing.T) {
 			deletions := 0
 			client.PrependReactor("delete", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
 				deletions++
+				options := action.(k8stesting.DeleteAction).GetDeleteOptions()
+				if options.Preconditions == nil || options.Preconditions.UID == nil || *options.Preconditions.UID != oldPod.UID {
+					t.Fatalf("delete did not require the original UID: %#v", options)
+				}
+				if options.PropagationPolicy == nil || *options.PropagationPolicy != metav1.DeletePropagationOrphan {
+					t.Fatalf("delete did not preserve the propagation policy: %#v", options)
+				}
 				if tt.deleteError != nil {
 					return true, nil, tt.deleteError
 				}
@@ -672,6 +691,41 @@ func TestMigrateSinglePod(t *testing.T) {
 				t.Fatal("pod event subscription was not removed")
 			}
 		})
+	}
+}
+
+func TestRecreatePodDoesNotDeleteConcurrentReplacement(t *testing.T) {
+	podName := spec.NamespacedName{Namespace: "default", Name: "acid-test-cluster-0"}
+	oldPod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: podName.Name, Namespace: podName.Namespace, UID: "old"}}
+	replacement := oldPod.DeepCopy()
+	replacement.UID = "new"
+	client := k8sfake.NewSimpleClientset(oldPod)
+	opConfig := config.Config{}
+	opConfig.PodDeletionWaitTimeout = &metav1.Duration{Duration: 20 * time.Millisecond}
+	c := New(Config{OpConfig: opConfig}, k8sutil.KubernetesClient{PodsGetter: client.CoreV1()},
+		acidv1.Postgresql{}, logger, record.NewFakeRecorder(2))
+
+	client.PrependReactor("delete", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		resource := v1.SchemeGroupVersion.WithResource("pods")
+		if err := client.Tracker().Delete(resource, podName.Namespace, podName.Name); err != nil {
+			t.Fatal(err)
+		}
+		if err := client.Tracker().Create(resource, replacement, podName.Namespace); err != nil {
+			t.Fatal(err)
+		}
+		options := action.(k8stesting.DeleteAction).GetDeleteOptions()
+		if options.Preconditions != nil && options.Preconditions.UID != nil && *options.Preconditions.UID != replacement.UID {
+			return true, nil, apierrors.NewConflict(schema.GroupResource{Resource: "pods"}, podName.Name, fmt.Errorf("UID precondition failed"))
+		}
+		return false, nil, nil
+	})
+
+	if _, err := c.recreatePod(podName); !apierrors.IsConflict(err) {
+		t.Fatalf("expected a UID precondition conflict, got %v", err)
+	}
+	pod, err := client.CoreV1().Pods(podName.Namespace).Get(context.TODO(), podName.Name, metav1.GetOptions{})
+	if err != nil || pod.UID != replacement.UID {
+		t.Fatalf("replacement was not preserved: pod=%v, error=%v", pod, err)
 	}
 }
 
