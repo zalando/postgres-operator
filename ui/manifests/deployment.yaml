@@ -18,7 +18,7 @@ spec:
       serviceAccountName: postgres-operator-ui
       containers:
         - name: "service"
-          image: ghcr.io/zalando/postgres-operator-ui:v1.13.0
+          image: ghcr.io/zalando/postgres-operator-ui:v2.0.3
           ports:
             - containerPort: 8081
               protocol: "TCP"
@@ -70,19 +70,17 @@ spec:
                   "cost_memory": 0.014375,
                   "free_iops": 3000,
                   "free_throughput": 125,
-                  "limit_iops": 16000,
-                  "limit_throughput": 1000,
+                  "limit_iops": 80000,
+                  "limit_throughput": 2000,
                   "postgresql_versions": [
+                    "18",
+                    "17",
                     "16",
                     "15",
-                    "14",
-                    "13",
-                    "12"
+                    "14"
                   ]
                 }
             # Exemple of settings to make snapshot view working in the ui when using AWS
-            # - name: WALE_S3_ENDPOINT
-            #   value: https+path://s3.us-east-1.amazonaws.com:443
             # - name: SPILO_S3_BACKUP_PREFIX
             #   value: spilo/
             # - name: AWS_ACCESS_KEY_ID
@@ -102,5 +100,3 @@ spec:
             #       key: AWS_DEFAULT_REGION
             # - name: SPILO_S3_BACKUP_BUCKET
             #   value: <s3 bucket used by the operator>
-            # - name: "USE_AWS_INSTANCE_PROFILE"
-            #   value: "true"
