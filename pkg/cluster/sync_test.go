@@ -1162,3 +1162,125 @@ func TestRetryPatroniSlotDeletionAfterPatchFailure(t *testing.T) {
 	assert.NoError(t, err)
 	assert.False(t, patched, "successful deletion must not be sent again")
 }
+
+// A slot that only exists in the manifest must not be remembered before Patroni
+// has accepted it. Otherwise a failed patch leaves the operator believing the
+// slot exists and the next sync deletes a slot that was never created.
+func TestDoNotTrackSlotUntilPatroniAcceptsIt(t *testing.T) {
+	const slotName = "pending_slot"
+	slot := map[string]string{"type": "logical", "plugin": "pgoutput", "database": "foo"}
+	pg := acidv1.Postgresql{Spec: acidv1.PostgresSpec{Patroni: acidv1.Patroni{
+		Slots: map[string]map[string]string{slotName: slot},
+	}}}
+	client, _ := newFakeK8sSyncClient()
+	cluster := New(Config{}, client, pg, logger, eventRecorder)
+
+	// Patroni does not know the slot yet, so the sync tries to create it once.
+	mockClient := mocks.NewMockHTTPClient(gomock.NewController(t))
+	mockClient.EXPECT().Do(gomock.Any()).DoAndReturn(func(req *http.Request) (*http.Response, error) {
+		body, err := io.ReadAll(req.Body)
+		assert.NoError(t, err)
+		assert.JSONEq(t, `{"slots":{"pending_slot":{"database":"foo","plugin":"pgoutput","type":"logical"}}}`, string(body))
+		return &http.Response{StatusCode: http.StatusConflict, Body: io.NopCloser(bytes.NewBufferString("temporary conflict"))}, nil
+	})
+	cluster.patroni = patroni.New(patroniLogger, mockClient)
+
+	pod := newMockPod("192.168.100.1")
+	patched, _, err := cluster.checkAndSetGlobalPostgreSQLConfiguration(pod, acidv1.Patroni{}, cluster.Spec.Patroni, nil, nil)
+	assert.ErrorContains(t, err, "temporary conflict")
+	assert.False(t, patched)
+	assert.NotContains(t, cluster.replicationSlots, slotName, "a slot Patroni rejected must not be tracked")
+
+	// The slot is removed from the manifest again. Patroni never created it, so
+	// there is nothing to delete and no further request must be sent.
+	cluster.Spec.Patroni.Slots = nil
+	patched, _, err = cluster.checkAndSetGlobalPostgreSQLConfiguration(pod, acidv1.Patroni{}, cluster.Spec.Patroni, nil, nil)
+	assert.NoError(t, err)
+	assert.False(t, patched, "a slot that was never created must not be deleted")
+}
+
+// A slot Patroni already holds with the desired value is remembered right away,
+// so that its later removal from the manifest is still detected (#2238).
+func TestTrackSlotAlreadyPresentInPatroniConfig(t *testing.T) {
+	const slotName = "existing_slot"
+	slot := map[string]string{"type": "logical", "plugin": "pgoutput", "database": "foo"}
+	pg := acidv1.Postgresql{Spec: acidv1.PostgresSpec{Patroni: acidv1.Patroni{
+		Slots: map[string]map[string]string{slotName: slot},
+	}}}
+	client, _ := newFakeK8sSyncClient()
+	cluster := New(Config{}, client, pg, logger, eventRecorder)
+	effective := acidv1.Patroni{Slots: map[string]map[string]string{slotName: slot}}
+
+	// Nothing differs, so the Patroni API must not be called at all.
+	cluster.patroni = patroni.New(patroniLogger, mocks.NewMockHTTPClient(gomock.NewController(t)))
+
+	pod := newMockPod("192.168.100.1")
+	patched, _, err := cluster.checkAndSetGlobalPostgreSQLConfiguration(pod, effective, cluster.Spec.Patroni, nil, nil)
+	assert.NoError(t, err)
+	assert.False(t, patched, "the slot is already configured")
+	assert.Contains(t, cluster.replicationSlots, slotName, "an already configured slot must stay tracked")
+}
+
+// Slots that are not in the manifest, for example the ones managed for streams,
+// are patched into Patroni but stay out of the deletion bookkeeping.
+func TestDoNotTrackSlotOutsideTheManifest(t *testing.T) {
+	const slotName = "stream_slot"
+	desired := acidv1.Patroni{Slots: map[string]map[string]string{
+		slotName: {"type": "logical", "plugin": "pgoutput", "database": "foo"},
+	}}
+	client, _ := newFakeK8sSyncClient()
+	cluster := New(Config{}, client, acidv1.Postgresql{}, logger, eventRecorder)
+
+	mockClient := mocks.NewMockHTTPClient(gomock.NewController(t))
+	mockClient.EXPECT().Do(gomock.Any()).DoAndReturn(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewBufferString("{}"))}, nil
+	})
+	cluster.patroni = patroni.New(patroniLogger, mockClient)
+
+	pod := newMockPod("192.168.100.1")
+	patched, _, err := cluster.checkAndSetGlobalPostgreSQLConfiguration(pod, acidv1.Patroni{}, desired, nil, nil)
+	assert.NoError(t, err)
+	assert.True(t, patched)
+	assert.NotContains(t, cluster.replicationSlots, slotName, "only manifest slots are tracked")
+}
+
+// Once Patroni accepted a manifest slot it is tracked, so removing it from the
+// manifest later makes the next sync delete it again.
+func TestTrackSlotAfterPatroniAcceptedIt(t *testing.T) {
+	const slotName = "accepted_slot"
+	slot := map[string]string{"type": "logical", "plugin": "pgoutput", "database": "foo"}
+	pg := acidv1.Postgresql{Spec: acidv1.PostgresSpec{Patroni: acidv1.Patroni{
+		Slots: map[string]map[string]string{slotName: slot},
+	}}}
+	client, _ := newFakeK8sSyncClient()
+	cluster := New(Config{}, client, pg, logger, eventRecorder)
+
+	respond := func(expected string) func(*http.Request) (*http.Response, error) {
+		return func(req *http.Request) (*http.Response, error) {
+			body, err := io.ReadAll(req.Body)
+			assert.NoError(t, err)
+			assert.JSONEq(t, expected, string(body))
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewBufferString("{}"))}, nil
+		}
+	}
+	mockClient := mocks.NewMockHTTPClient(gomock.NewController(t))
+	gomock.InOrder(
+		mockClient.EXPECT().Do(gomock.Any()).DoAndReturn(respond(`{"slots":{"accepted_slot":{"database":"foo","plugin":"pgoutput","type":"logical"}}}`)),
+		mockClient.EXPECT().Do(gomock.Any()).DoAndReturn(respond(`{"slots":{"accepted_slot":null}}`)),
+	)
+	cluster.patroni = patroni.New(patroniLogger, mockClient)
+
+	pod := newMockPod("192.168.100.1")
+	patched, _, err := cluster.checkAndSetGlobalPostgreSQLConfiguration(pod, acidv1.Patroni{}, cluster.Spec.Patroni, nil, nil)
+	assert.NoError(t, err)
+	assert.True(t, patched)
+	assert.Contains(t, cluster.replicationSlots, slotName, "an accepted slot must be tracked")
+
+	// dropping it from the manifest must delete it in Patroni
+	cluster.Spec.Patroni.Slots = nil
+	effective := acidv1.Patroni{Slots: map[string]map[string]string{slotName: slot}}
+	patched, _, err = cluster.checkAndSetGlobalPostgreSQLConfiguration(pod, effective, cluster.Spec.Patroni, nil, nil)
+	assert.NoError(t, err)
+	assert.True(t, patched)
+	assert.NotContains(t, cluster.replicationSlots, slotName, "a deleted slot must no longer be tracked")
+}
