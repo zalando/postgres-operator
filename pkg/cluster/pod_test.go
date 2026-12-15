@@ -201,10 +201,10 @@ func TestSyncStatefulSetAdmittedIRSA(t *testing.T) {
 			}
 			cfg := Config{OpConfig: config.Config{
 				PodManagementPolicy: "ordered_ready", PodServiceAccountName: "postgres-pod", IRSARoleARN: tt.role,
-				MinInstances: -1, MaxInstances: -1,
 				PatroniAPICheckInterval: &metav1.Duration{Duration: time.Millisecond},
 				PatroniAPICheckTimeout:  &metav1.Duration{Duration: time.Millisecond},
 				Resources: config.Resources{
+					MinInstances: -1, MaxInstances: -1,
 					ResourceCheckInterval:  &metav1.Duration{Duration: time.Millisecond},
 					ResourceCheckTimeout:   &metav1.Duration{Duration: time.Second},
 					PodDeletionWaitTimeout: &metav1.Duration{Duration: time.Second},
