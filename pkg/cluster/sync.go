@@ -954,6 +954,15 @@ func (c *Cluster) AnnotationsToPropagate(annotations map[string]string) map[stri
 	return nil
 }
 
+// rememberManifestSlot tracks a replication slot that Patroni holds, so that its
+// removal from the manifest is detected on a later sync. Slots that are not in
+// the manifest, like the ones managed for streams, are deliberately not tracked.
+func (c *Cluster) rememberManifestSlot(slotName string, slot interface{}) {
+	if _, exists := c.Spec.Patroni.Slots[slotName]; exists {
+		c.replicationSlots[slotName] = slot
+	}
+}
+
 // checkAndSetGlobalPostgreSQLConfiguration checks whether cluster-wide API parameters
 // (like max_connections) have changed and if necessary sets it via the Patroni API
 func (c *Cluster) checkAndSetGlobalPostgreSQLConfiguration(pod *v1.Pod, effectivePatroniConfig, desiredPatroniConfig acidv1.Patroni, effectivePgParameters, desiredPgParameters map[string]string) (bool, bool, error) {
@@ -1013,14 +1022,11 @@ func (c *Cluster) checkAndSetGlobalPostgreSQLConfiguration(pod *v1.Pod, effectiv
 	}
 	// check if specified slots exist in config and if they differ
 	for slotName, desiredSlot := range desiredPatroniConfig.Slots {
-		// only add slots specified in manifest to c.replicationSlots
-		for manifestSlotName := range c.Spec.Patroni.Slots {
-			if manifestSlotName == slotName {
-				c.replicationSlots[slotName] = desiredSlot
-			}
-		}
 		if effectiveSlot, exists := effectivePatroniConfig.Slots[slotName]; exists {
 			if reflect.DeepEqual(desiredSlot, effectiveSlot) {
+				// Patroni already holds the slot, so track it right away to keep
+				// detecting its removal from the manifest after a restart.
+				c.rememberManifestSlot(slotName, desiredSlot)
 				continue
 			}
 		}
@@ -1079,7 +1085,9 @@ func (c *Cluster) checkAndSetGlobalPostgreSQLConfiguration(pod *v1.Pod, effectiv
 	for slotName, slot := range slotsToSet {
 		if slot == nil {
 			delete(c.replicationSlots, slotName)
+			continue
 		}
+		c.rememberManifestSlot(slotName, slot)
 	}
 	configPatched = true
 
