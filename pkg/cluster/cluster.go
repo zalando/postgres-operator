@@ -96,6 +96,10 @@ type Cluster struct {
 	podEventsQueue   *cache.FIFO
 	replicationSlots map[string]interface{}
 
+	irsaAdmissionFailures sync.Map
+	irsaAdmissionPending  bool
+	podServiceAccount     *v1.ServiceAccount
+
 	teamsAPIClient      teams.Interface
 	oauthTokenGetter    OAuthTokenGetter
 	KubeClient          k8sutil.KubernetesClient // TODO: move clients to the better place?
@@ -380,6 +384,19 @@ func (c *Cluster) Create() (err error) {
 	if err = c.waitStatefulsetPodsReady(); err != nil {
 		c.logger.Errorf("failed to create cluster: %v", err)
 		return err
+	}
+	if c.OpConfig.IRSARoleARN != "" {
+		pods, listErr := c.listPods()
+		if listErr != nil {
+			return listErr
+		}
+		for _, pod := range pods {
+			if admissionErr := c.podIRSAInjectionError(&pod); admissionErr != nil {
+				c.irsaAdmissionPending = true
+				c.eventRecorder.Eventf(c.GetReference(), v1.EventTypeWarning, "IRSAAdmissionFailed", "%v", admissionErr)
+				return fmt.Errorf("cluster pods are ready but IRSA admission is incomplete: %w", admissionErr)
+			}
+		}
 	}
 	c.logger.Infof("pods are ready")
 	c.eventRecorder.Event(c.GetReference(), v1.EventTypeNormal, "StatefulSet", "Pods are ready")
@@ -1043,7 +1060,7 @@ func (c *Cluster) Update(oldSpec, newSpec *acidv1.Postgresql) error {
 		currentStatus := newSpec.Status.DeepCopy()
 		newSpec.Status.PostgresClusterStatus = acidv1.ClusterStatusRunning
 
-		if updateFailed {
+		if updateFailed || c.irsaAdmissionPending {
 			newSpec.Status.PostgresClusterStatus = acidv1.ClusterStatusUpdateFailed
 		}
 
