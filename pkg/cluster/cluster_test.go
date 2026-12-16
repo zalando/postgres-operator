@@ -24,7 +24,9 @@ import (
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/record"
 )
 
@@ -88,7 +90,50 @@ var cl = New(
 )
 
 func TestCreate(t *testing.T) {
-	clientSet := fake.NewSimpleClientset()
+	for _, tt := range []struct {
+		name       string
+		operation  string
+		roleARN    string
+		denyUpdate bool
+	}{
+		{name: "without IRSA", operation: "create"},
+		{name: "existing ServiceAccount missing IRSA annotation", operation: "create", roleARN: "arn:aws:iam::123456789012:role/postgres"},
+		{name: "create aborts on annotation update failure", operation: "create", roleARN: "arn:aws:iam::123456789012:role/postgres", denyUpdate: true},
+		{name: "sync aborts on annotation update failure", operation: "sync", roleARN: "arn:aws:iam::123456789012:role/postgres", denyUpdate: true},
+		{name: "update aborts on annotation update failure", operation: "update", roleARN: "arn:aws:iam::123456789012:role/postgres", denyUpdate: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			testClusterServiceAccount(t, tt.operation, tt.roleARN, tt.denyUpdate)
+		})
+	}
+}
+
+func testClusterServiceAccount(t *testing.T, operation, roleARN string, denyUpdate bool) {
+	const serviceAccountName = "postgres-pod"
+	clientSet := fake.NewSimpleClientset(&v1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{
+		Name: serviceAccountName, Namespace: "test", Annotations: map[string]string{"example.com/owner": "team"},
+	}})
+	statefulSetTouched := false
+	clientSet.PrependReactor("*", "statefulsets", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		statefulSetTouched = true
+		if action.GetVerb() == "create" {
+			object, err := clientSet.Tracker().Get(v1.SchemeGroupVersion.WithResource("serviceaccounts"), "test", serviceAccountName)
+			if !assert.NoError(t, err) {
+				return true, nil, err
+			}
+			annotations := object.(*v1.ServiceAccount).Annotations
+			assert.Equal(t, roleARN, annotations[constants.IRSAAnnotation])
+			assert.Equal(t, "team", annotations["example.com/owner"])
+		}
+		return false, nil, nil
+	})
+	updateDenied := false
+	if denyUpdate {
+		clientSet.PrependReactor("update", "serviceaccounts", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			updateDenied = true
+			return true, nil, fmt.Errorf("ServiceAccount update denied")
+		})
+	}
 	acidClientSet := fakeacidv1.NewSimpleClientset()
 	clusterName := "cluster-with-finalizer"
 	clusterNamespace := "test"
@@ -103,6 +148,7 @@ func TestCreate(t *testing.T) {
 		PodsGetter:                   clientSet.CoreV1(),
 		PostgresqlsGetter:            acidClientSet.AcidV1(),
 		ServicesGetter:               clientSet.CoreV1(),
+		ServiceAccountsGetter:        clientSet.CoreV1(),
 		SecretsGetter:                clientSet.CoreV1(),
 		StatefulSetsGetter:           clientSet.AppsV1(),
 	}
@@ -141,6 +187,8 @@ func TestCreate(t *testing.T) {
 			OpConfig: config.Config{
 				PodManagementPolicy:     "ordered_ready",
 				PodTerminateGracePeriod: &metav1.Duration{Duration: 600 * time.Second},
+				PodServiceAccountName:   serviceAccountName,
+				IRSARoleARN:             roleARN,
 				Resources: config.Resources{
 					ClusterLabels:         map[string]string{"application": "spilo"},
 					ClusterNameLabel:      "cluster-name",
@@ -154,10 +202,29 @@ func TestCreate(t *testing.T) {
 				},
 				EnableFinalizers: util.True(),
 			},
-		}, client, pg, logger, eventRecorder)
+		}, client, pg, logger, record.NewFakeRecorder(7))
 
-	err := cluster.Create()
+	var err error
+	expectedStatus := acidv1.ClusterStatusAddFailed
+	switch operation {
+	case "sync":
+		err = cluster.Sync(pg.DeepCopy())
+		expectedStatus = acidv1.ClusterStatusSyncFailed
+	case "update":
+		err = cluster.Update(pg.DeepCopy(), pg.DeepCopy())
+		expectedStatus = acidv1.ClusterStatusUpdateFailed
+	default:
+		err = cluster.Create()
+	}
+	if denyUpdate {
+		assert.ErrorContains(t, err, "ServiceAccount update denied")
+		assert.True(t, updateDenied)
+		assert.False(t, statefulSetTouched, "StatefulSet reconciliation must not follow a failed ServiceAccount update")
+		assert.Equal(t, expectedStatus, cluster.Status.PostgresClusterStatus)
+		return
+	}
 	assert.NoError(t, err)
+	assert.True(t, statefulSetTouched)
 
 	if !cluster.hasFinalizer() {
 		t.Errorf("%s - expected finalizer not found on cluster", t.Name())

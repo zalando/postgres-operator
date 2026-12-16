@@ -179,6 +179,42 @@ func testPostgresqlOwnedBy(controller string) *acidv1.Postgresql {
 	}
 }
 
+func TestInitialAddEventTypeDetectsStartupChanges(t *testing.T) {
+	current := testPostgresqlOwnedBy("postgresql-test")
+
+	unchanged := current.DeepCopy()
+	unchanged.ResourceVersion = "2"
+	unchanged.Status.PostgresClusterStatus = acidv1.ClusterStatusRunning
+
+	specChanged := current.DeepCopy()
+	specChanged.Spec.NumberOfInstances = 3
+
+	annotationsChanged := current.DeepCopy()
+	annotationsChanged.Annotations["example.com/changed"] = "true"
+
+	deletionStarted := current.DeepCopy()
+	deletionStarted.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+
+	tests := []struct {
+		name   string
+		added  *acidv1.Postgresql
+		expect EventType
+	}{
+		{name: "unchanged cluster", added: unchanged},
+		{name: "spec changed during startup", added: specChanged, expect: EventUpdate},
+		{name: "annotations changed during startup", added: annotationsChanged, expect: EventUpdate},
+		{name: "deletion started during startup", added: deletionStarted, expect: EventUpdate},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := initialAddEventType(current, tt.added); got != tt.expect {
+				t.Errorf("initialAddEventType() = %q, want %q", got, tt.expect)
+			}
+		})
+	}
+}
+
 // Changing the controller annotation to this operator's ID makes postgresqlCheck reject
 // the previous manifest, so without an explicit branch the event is dropped entirely and
 // the cluster is only picked up by the next resync.
