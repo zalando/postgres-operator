@@ -395,8 +395,9 @@ func (c *Cluster) syncService(role PostgresRole) error {
 		if !k8sutil.ResourceAlreadyExists(err) {
 			return fmt.Errorf("could not create missing %s service: %v", role, err)
 		}
-		c.logger.Infof("%s service %q already exists", role, util.NameFromMeta(svc.ObjectMeta))
-		if svc, err = c.KubeClient.Services(c.Namespace).Get(context.TODO(), c.serviceName(role), metav1.GetOptions{}); err != nil {
+		serviceName := c.serviceName(role)
+		c.logger.Infof("%s service %q already exists", role, serviceName)
+		if svc, err = c.KubeClient.Services(c.Namespace).Get(context.TODO(), serviceName, metav1.GetOptions{}); err != nil {
 			return fmt.Errorf("could not fetch existing %s service: %v", role, err)
 		}
 	}
@@ -448,8 +449,9 @@ func (c *Cluster) syncEndpoint(role PostgresRole) error {
 		if !k8sutil.ResourceAlreadyExists(err) {
 			return fmt.Errorf("could not create missing %s endpoint: %v", role, err)
 		}
-		c.logger.Infof("%s endpoint %q already exists", role, util.NameFromMeta(ep.ObjectMeta))
-		if ep, err = c.KubeClient.Endpoints(c.Namespace).Get(context.TODO(), c.serviceName(role), metav1.GetOptions{}); err != nil {
+		endpointName := c.serviceName(role)
+		c.logger.Infof("%s endpoint %q already exists", role, endpointName)
+		if ep, err = c.KubeClient.Endpoints(c.Namespace).Get(context.TODO(), endpointName, metav1.GetOptions{}); err != nil {
 			return fmt.Errorf("could not fetch existing %s endpoint: %v", role, err)
 		}
 	}
@@ -487,10 +489,12 @@ func (c *Cluster) syncPrimaryPodDisruptionBudget(isUpdate bool) error {
 		if !k8sutil.ResourceAlreadyExists(err) {
 			return fmt.Errorf("could not create primary pod disruption budget: %v", err)
 		}
-		c.logger.Infof("pod disruption budget %q already exists", util.NameFromMeta(pdb.ObjectMeta))
-		if pdb, err = c.KubeClient.PodDisruptionBudgets(c.Namespace).Get(context.TODO(), c.PrimaryPodDisruptionBudgetName(), metav1.GetOptions{}); err != nil {
-			return fmt.Errorf("could not fetch existing %q pod disruption budget", util.NameFromMeta(pdb.ObjectMeta))
+		pdbName := c.PrimaryPodDisruptionBudgetName()
+		c.logger.Infof("pod disruption budget %q already exists", pdbName)
+		if pdb, err = c.KubeClient.PodDisruptionBudgets(c.Namespace).Get(context.TODO(), pdbName, metav1.GetOptions{}); err != nil {
+			return fmt.Errorf("could not fetch existing %q pod disruption budget: %v", pdbName, err)
 		}
+		c.PrimaryPodDisruptionBudget = pdb
 	}
 
 	return nil
@@ -526,10 +530,12 @@ func (c *Cluster) syncCriticalOpPodDisruptionBudget(isUpdate bool) error {
 		if !k8sutil.ResourceAlreadyExists(err) {
 			return fmt.Errorf("could not create pod disruption budget for critical operations: %v", err)
 		}
-		c.logger.Infof("pod disruption budget %q already exists", util.NameFromMeta(pdb.ObjectMeta))
-		if pdb, err = c.KubeClient.PodDisruptionBudgets(c.Namespace).Get(context.TODO(), c.criticalOpPodDisruptionBudgetName(), metav1.GetOptions{}); err != nil {
-			return fmt.Errorf("could not fetch existing %q pod disruption budget", util.NameFromMeta(pdb.ObjectMeta))
+		pdbName := c.criticalOpPodDisruptionBudgetName()
+		c.logger.Infof("pod disruption budget %q already exists", pdbName)
+		if pdb, err = c.KubeClient.PodDisruptionBudgets(c.Namespace).Get(context.TODO(), pdbName, metav1.GetOptions{}); err != nil {
+			return fmt.Errorf("could not fetch existing %q pod disruption budget: %v", pdbName, err)
 		}
+		c.CriticalOpPodDisruptionBudget = pdb
 	}
 
 	return nil

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	v1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -29,6 +30,8 @@ import (
 	"github.com/zalando/postgres-operator/v2/pkg/util/constants"
 	"github.com/zalando/postgres-operator/v2/pkg/util/k8sutil"
 	"github.com/zalando/postgres-operator/v2/pkg/util/patroni"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/fake"
 )
 
@@ -1161,4 +1164,138 @@ func TestRetryPatroniSlotDeletionAfterPatchFailure(t *testing.T) {
 	patched, _, err = cluster.checkAndSetGlobalPostgreSQLConfiguration(pod, effective, cluster.Spec.Patroni, nil, nil)
 	assert.NoError(t, err)
 	assert.False(t, patched, "successful deletion must not be sent again")
+}
+
+func TestSyncAlreadyExistsRaceDoesNotPanic(t *testing.T) {
+	const (
+		clusterName = "acid-race-cluster"
+		namespace   = "default"
+	)
+
+	newTestCluster := func(t *testing.T, useConfigMaps bool, reactorResource string, objFactory func(name string) runtime.Object) (*Cluster, *fake.Clientset) {
+		t.Helper()
+		cs := fake.NewSimpleClientset()
+		acidCS := fakeacidv1.NewSimpleClientset()
+
+		// Create required pod service account and statefulset/pods so Sync reaches PDBs too.
+		_, err := cs.CoreV1().ServiceAccounts(namespace).Create(context.TODO(), &v1.ServiceAccount{
+			ObjectMeta: metav1.ObjectMeta{Name: "postgres-pod", Namespace: namespace},
+		}, metav1.CreateOptions{})
+		assert.NoError(t, err)
+
+		pg := acidv1.Postgresql{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      clusterName,
+				Namespace: namespace,
+			},
+			Spec: acidv1.PostgresSpec{
+				Volume:            acidv1.Volume{Size: "1Gi"},
+				NumberOfInstances: 1,
+				Patroni: acidv1.Patroni{
+					InitDB: map[string]string{"encoding": "UTF8"},
+				},
+			},
+		}
+		_, err = acidCS.AcidV1().Postgresqls(namespace).Create(context.TODO(), &pg, metav1.CreateOptions{})
+		assert.NoError(t, err)
+
+		client := k8sutil.KubernetesClient{
+			PodsGetter:                   cs.CoreV1(),
+			SecretsGetter:                cs.CoreV1(),
+			ServicesGetter:               cs.CoreV1(),
+			EndpointsGetter:              cs.CoreV1(),
+			ConfigMapsGetter:             cs.CoreV1(),
+			ServiceAccountsGetter:        cs.CoreV1(),
+			StatefulSetsGetter:           cs.AppsV1(),
+			PodDisruptionBudgetsGetter:   cs.PolicyV1(),
+			PostgresqlsGetter:            acidCS.AcidV1(),
+			DeploymentsGetter:            cs.AppsV1(),
+			CronJobsGetter:               cs.BatchV1(),
+			PersistentVolumeClaimsGetter: cs.CoreV1(),
+		}
+
+		// Simulate a concurrent creator: first Create returns AlreadyExists and stores the object so the subsequent Get succeeds.
+		cs.PrependReactor("create", reactorResource, func(action k8stesting.Action) (bool, runtime.Object, error) {
+			createAction := action.(k8stesting.CreateAction)
+			metaObj := createAction.GetObject().(metav1.Object)
+			_ = cs.Tracker().Add(objFactory(metaObj.GetName()))
+			return true, nil, apierrors.NewAlreadyExists(schema.GroupResource{Resource: reactorResource}, metaObj.GetName())
+		})
+
+		cluster := New(Config{
+			OpConfig: config.Config{
+				PatroniAPICheckInterval:   &metav1.Duration{Duration: 1 * time.Millisecond},
+				PatroniAPICheckTimeout:    &metav1.Duration{Duration: 5 * time.Millisecond},
+				PodManagementPolicy:       "ordered_ready",
+				PodServiceAccountName:     "postgres-pod",
+				EnablePodDisruptionBudget: boolToPointer(true),
+				KubernetesUseConfigMaps:   boolToPointer(useConfigMaps),
+				StorageResizeMode:         "off",
+				ProtectedRoles:            []string{"admin"},
+				Auth: config.Auth{
+					SecretNameTemplate:  "{username}.{cluster}.credentials.{tprkind}.{tprgroup}",
+					SuperUsername:       "postgres",
+					ReplicationUsername: "standby",
+				},
+				Resources: config.Resources{
+					DefaultCPURequest:     "100m",
+					DefaultCPULimit:       "100m",
+					DefaultMemoryRequest:  "100Mi",
+					DefaultMemoryLimit:    "100Mi",
+					MaxInstances:          -1,
+					PodRoleLabel:          "spilo-role",
+					ClusterNameLabel:      "cluster-name",
+					ResourceCheckInterval: &metav1.Duration{Duration: 1 * time.Millisecond},
+					ResourceCheckTimeout:  &metav1.Duration{Duration: 5 * time.Millisecond},
+				},
+			},
+		}, client, pg, logger, eventRecorder)
+
+		mockClient := mocks.NewMockHTTPClient(gomock.NewController(t))
+		mockClient.EXPECT().Do(gomock.Any()).Return(&http.Response{
+			StatusCode: 200,
+			Body:       io.NopCloser(bytes.NewReader([]byte(`{"postgresql":{"parameters":{"max_connections":50}},"ttl":20}`))),
+		}, nil).AnyTimes()
+		cluster.patroni = patroni.New(patroniLogger, mockClient)
+		cluster.Name = clusterName
+		cluster.Namespace = namespace
+
+		// Pre-create statefulset and pod so syncStatefulSet does not block waiting for pods.
+		_, err = cluster.createStatefulSet()
+		assert.NoError(t, err)
+		for _, pod := range createPods(cluster) {
+			_, err = cs.CoreV1().Pods(namespace).Create(context.TODO(), &pod, metav1.CreateOptions{})
+			assert.NoError(t, err)
+		}
+
+		return cluster, cs
+	}
+
+	t.Run("service AlreadyExists race", func(t *testing.T) {
+		cluster, _ := newTestCluster(t, true, "services", func(name string) runtime.Object {
+			return &v1.Service{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace}}
+		})
+		err := cluster.Sync(&cluster.Postgresql)
+		assert.NoError(t, err)
+		assert.NotNil(t, cluster.GetServiceMaster())
+	})
+
+	t.Run("endpoint AlreadyExists race", func(t *testing.T) {
+		cluster, _ := newTestCluster(t, false, "endpoints", func(name string) runtime.Object {
+			return &v1.Endpoints{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace}}
+		})
+		err := cluster.Sync(&cluster.Postgresql)
+		assert.NoError(t, err)
+		assert.NotNil(t, cluster.GetEndpointMaster())
+	})
+
+	t.Run("poddisruptionbudget AlreadyExists race", func(t *testing.T) {
+		cluster, _ := newTestCluster(t, true, "poddisruptionbudgets", func(name string) runtime.Object {
+			return &policyv1.PodDisruptionBudget{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace}}
+		})
+		err := cluster.Sync(&cluster.Postgresql)
+		assert.NoError(t, err)
+		assert.NotNil(t, cluster.GetPrimaryPodDisruptionBudget())
+		assert.NotNil(t, cluster.GetCriticalOpPodDisruptionBudget())
+	})
 }
