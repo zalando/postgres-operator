@@ -602,6 +602,15 @@ func (c *Cluster) generatePoolerServiceAnnotations(role PostgresRole, spec *acid
 	var dnsString string
 	annotations := c.getCustomServiceAnnotations(role, spec)
 
+	if spec != nil {
+		switch role {
+		case Master:
+			maps.Copy(annotations, spec.MasterPoolerServiceAnnotations)
+		case Replica:
+			maps.Copy(annotations, spec.ReplicaPoolerServiceAnnotations)
+		}
+	}
+
 	nodePort, _ := c.shouldCreateNodePortForPoolerService(role, spec)
 
 	if !nodePort && c.shouldCreateLoadBalancerForPoolerService(role, spec) {

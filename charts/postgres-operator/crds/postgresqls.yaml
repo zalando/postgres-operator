@@ -2190,6 +2190,10 @@ spec:
               masterPoolerNodePort:
                 format: int32
                 type: integer
+              masterPoolerServiceAnnotations:
+                type: object
+                additionalProperties:
+                  type: string
               masterServiceAnnotations:
                 additionalProperties:
                   type: string
@@ -2494,6 +2498,10 @@ spec:
               replicaPoolerNodePort:
                 format: int32
                 type: integer
+              replicaPoolerServiceAnnotations:
+                type: object
+                additionalProperties:
+                  type: string
               replicaServiceAnnotations:
                 additionalProperties:
                   type: string
