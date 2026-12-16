@@ -41,7 +41,8 @@ directory.
 
 When an E2E test fails, the runner prints Postgres and operator pod status,
 recent Kubernetes warning and pod events, and the latest operator logs to help
-identify the cause.
+identify the cause. It also reports the last operator worker-status request,
+including its exit code, response, and error output.
 
 To run the end 2 end test and keep the kind state execute:
 ```bash
