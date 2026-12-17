@@ -846,6 +846,12 @@ Note, a time zone is required for `timestamp` in the format of `+00:00` (UTC).
 
 The operator will try to find the WAL location based on the configured
 `wal_[s3|gs]_bucket` or `wal_az_storage_account` and the specified `uid`.
+When `timestamp` is set and `s3_wal_path` is omitted, the operator automatically
+populates `CLONE_SCOPE` (from `clone.cluster`), `CLONE_METHOD=CLONE_WITH_WALE`,
+`CLONE_WAL_BUCKET_SCOPE_PREFIX=""`, `CLONE_WAL_S3_BUCKET` (from operator
+`wal_s3_bucket`), and `CLONE_WAL_BUCKET_SCOPE_SUFFIX=/<uid>`. See
+[Restoring physical backups](administrator.md#restoring-physical-backups) for which
+`CLONE_*` variables belong in `pod_environment_configmap`.
 You can find the UID of the source cluster in its metadata:
 
 ```yaml
