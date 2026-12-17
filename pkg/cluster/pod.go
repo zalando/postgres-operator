@@ -420,19 +420,26 @@ func (c *Cluster) recreatePod(podName spec.NamespacedName) (*v1.Pod, error) {
 	defer c.unregisterPodSubscriber(podName)
 	defer close(stopCh)
 
-	err := retryutil.Retry(1*time.Second, 5*time.Second,
+	pods := c.KubeClient.Pods(podName.Namespace)
+	oldPod, err := pods.Get(context.TODO(), podName.Name, metav1.GetOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("could not get pod before recreation: %w", err)
+	}
+	deleteOptions := c.deleteOptions
+	deleteOptions.Preconditions = &metav1.Preconditions{UID: &oldPod.UID}
+	err = retryutil.Retry(1*time.Second, 5*time.Second,
 		func() (bool, error) {
-			err2 := c.KubeClient.Pods(podName.Namespace).Delete(
+			err2 := pods.Delete(
 				context.TODO(),
 				podName.Name,
-				c.deleteOptions)
+				deleteOptions)
 			if err2 != nil {
 				return false, err2
 			}
 			return true, nil
 		})
 	if err != nil {
-		return nil, fmt.Errorf("could not delete pod: %v", err)
+		return nil, fmt.Errorf("could not delete pod: %w", err)
 	}
 
 	if err := c.waitForPodDeletion(ch); err != nil {
@@ -479,11 +486,20 @@ func (c *Cluster) recreatePods(pods []v1.Pod, switchoverCandidates []spec.Namesp
 	}
 
 	if masterPod != nil {
+		masterPodName := util.NameFromMeta(masterPod.ObjectMeta)
 		// switchover if
 		// 1. we have not observed a new master pod when re-creating former replicas
 		// 2. we know possible switchover targets even when no replicas were recreated
 		// 3. the master pod is actually running (can't switchover a dead master)
+		// 4. the logical replication slot(s) lag is below the configured threshold
 		if newMasterPod == nil && len(replicas) > 0 && !podIsNotRunning(masterPod) {
+			laggingSlots, err := c.getLaggingLogicalReplicationSlots(&masterPodName, logicalReplicationSlotLagThreshold)
+			if err != nil {
+				return fmt.Errorf("could not check logical replication slot lag: %w", err)
+			}
+			if laggingSlots != "" {
+				return fmt.Errorf("postponing switchover, logical replication slot lag exceeds %d bytes (slot_name|lag_bytes): %s", logicalReplicationSlotLagThreshold, laggingSlots)
+			}
 			masterCandidate, err := c.getSwitchoverCandidate(masterPod)
 			if err != nil {
 				// do not recreate master now so it will keep the update annotation and switchover will be retried on next sync
@@ -495,13 +511,12 @@ func (c *Cluster) recreatePods(pods []v1.Pod, switchoverCandidates []spec.Namesp
 		} else if newMasterPod == nil && len(replicas) == 0 {
 			c.logger.Warningf("cannot perform switch over before re-creating the pod: no replicas")
 		} else if podIsNotRunning(masterPod) {
-			c.logger.Warningf("master pod %q is not running, skipping switchover and recreating directly",
-				util.NameFromMeta(masterPod.ObjectMeta))
+			c.logger.Warningf("master pod %q is not running, skipping switchover and recreating directly", masterPodName)
 		}
-		c.logger.Infof("recreating old master pod %q", util.NameFromMeta(masterPod.ObjectMeta))
+		c.logger.Infof("recreating old master pod %q", masterPodName)
 
-		if _, err := c.recreatePod(util.NameFromMeta(masterPod.ObjectMeta)); err != nil {
-			return fmt.Errorf("could not recreate old master pod %q: %v", util.NameFromMeta(masterPod.ObjectMeta), err)
+		if _, err := c.recreatePod(masterPodName); err != nil {
+			return fmt.Errorf("could not recreate old master pod %q: %v", masterPodName, err)
 		}
 	}
 
