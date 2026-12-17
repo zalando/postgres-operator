@@ -779,7 +779,11 @@ yet officially supported.
 
 * **wal_s3_bucket**
   S3 bucket to use for shipping WAL segments with WAL-E. A bucket has to be
-  present and accessible by Postgres pods. At the moment, supported services by
+  present and accessible by Postgres pods. Setting a non-empty value here is also
+  what makes the operator inject `WAL_BUCKET_SCOPE_SUFFIX=/<uid>` and
+  `WAL_BUCKET_SCOPE_PREFIX=""` (plus `CLONE_WAL_S3_BUCKET` when cloning without
+  `s3_wal_path`), even if `WAL_S3_BUCKET` is overridden per cluster in `spec.env` or
+  `pod_environment_configmap`. At the moment, supported services by
   Spilo are S3 and GCS. The default is empty.
 
 * **wal_gs_bucket**
