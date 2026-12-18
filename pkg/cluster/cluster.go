@@ -222,7 +222,11 @@ func (c *Cluster) initUsers() error {
 
 	// if team member deprecation is enabled save current state of pgUsers
 	// to check for deleted roles
-	c.pgUsersCache = map[string]spec.PgUser{}
+	// cached users stay until their deprecation succeeded (see syncRoles), so
+	// a failed revoke/rename of a removed team member is retried on the next sync
+	if c.pgUsersCache == nil || !c.OpConfig.EnableTeamMemberDeprecation {
+		c.pgUsersCache = map[string]spec.PgUser{}
+	}
 	if c.OpConfig.EnableTeamMemberDeprecation {
 		for k, v := range c.pgUsers {
 			if v.Origin == spec.RoleOriginTeamsAPI {
@@ -360,6 +364,9 @@ func (c *Cluster) Create() (err error) {
 
 	if c.Statefulset != nil {
 		return fmt.Errorf("statefulset already exists in the cluster")
+	}
+	if err = c.syncPodServiceAccount(); err != nil {
+		return fmt.Errorf("could not sync pod service account: %v", err)
 	}
 	ss, err = c.createStatefulSet()
 	if err != nil {
@@ -583,15 +590,6 @@ func (c *Cluster) compareStatefulSetWith(statefulSet *appsv1.StatefulSet) *compa
 		needsReplace = true
 		needsRollUpdate = true
 		reasons = append(reasons, "new statefulset's pod priority class in spec does not match the current one")
-	}
-
-	// lazy Spilo update: modify the image in the statefulset itself but let its pods run with the old image
-	// until they are re-created for other reasons, for example during maintenance window or node rotation
-	effectivePodImage := getPostgresContainer(&c.Statefulset.Spec.Template.Spec).Image
-	desiredImage := getPostgresContainer(&statefulSet.Spec.Template.Spec).Image
-	if c.OpConfig.EnableLazySpiloUpgrade && !reflect.DeepEqual(effectivePodImage, desiredImage) {
-		needsReplace = true
-		reasons = append(reasons, lazySpiloUpdateReason)
 	}
 
 	if needsRollUpdate || needsReplace {
@@ -1136,8 +1134,8 @@ func (c *Cluster) Update(oldSpec, newSpec *acidv1.Postgresql) error {
 
 	// Pod service account (IRSA annotation sync)
 	if err := c.syncPodServiceAccount(); err != nil {
-		c.logger.Errorf("could not sync pod service account: %v", err)
 		updateFailed = true
+		return fmt.Errorf("could not sync pod service account: %v", err)
 	}
 
 	// Statefulset

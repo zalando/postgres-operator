@@ -219,10 +219,31 @@ func (c *Controller) processEvent(event ClusterEvent, isInInitialList bool) {
 		}
 	}
 
+	if event.EventType == EventAdd && clusterFound && event.NewSpec.ObjectMeta.UID == cl.ObjectMeta.UID {
+		if eventType := initialAddEventType(&cl.Postgresql, event.NewSpec); eventType != "" {
+			lg.Infof("received add event for Postgres cluster changed during startup")
+			event.EventType = eventType
+			event.OldSpec = cl.Postgresql.DeepCopy()
+		}
+	}
+
 	switch event.EventType {
 	case EventAdd:
 		if clusterFound {
-			lg.Infof("received add event for already existing Postgres cluster")
+			if event.NewSpec.ObjectMeta.UID == cl.ObjectMeta.UID {
+				lg.Infof("received add event for already existing Postgres cluster")
+				return
+			}
+			lg.Infof("received add event for recreated Postgres cluster, syncing it")
+			c.curWorkerCluster.Store(event.WorkerID, cl)
+			if err = cl.Sync(event.NewSpec); err != nil {
+				cl.Error = fmt.Sprintf("could not sync cluster: %v", err)
+				c.eventRecorder.Eventf(cl.GetReference(), v1.EventTypeWarning, "Sync", "%v", cl.Error)
+				lg.Error(cl.Error)
+				return
+			}
+			cl.Error = ""
+			lg.Infof("cluster has been synced")
 			return
 		}
 
@@ -523,9 +544,30 @@ func (c *Controller) postgresqlAdd(obj interface{}) {
 	}
 }
 
+func initialAddEventType(current, added *acidv1.Postgresql) EventType {
+	if !reflect.DeepEqual(current.Spec, added.Spec) ||
+		!reflect.DeepEqual(current.Annotations, added.Annotations) ||
+		(current.DeletionTimestamp.IsZero() && !added.DeletionTimestamp.IsZero()) {
+		return EventUpdate
+	}
+	return ""
+}
+
 func (c *Controller) postgresqlUpdate(prev, cur interface{}) {
 	pgOld := c.postgresqlCheck(prev)
 	pgNew := c.postgresqlCheck(cur)
+
+	// The cluster has just become ours: the previous manifest named a different
+	// controller, so postgresqlCheck rejected it and the block below never runs.
+	// Without this the event is dropped entirely and the cluster is only picked up
+	// by the next resync. Sync rather than update, because the Kubernetes objects
+	// may have been created by another operator and there is no old spec worth
+	// diffing against.
+	if pgOld == nil && pgNew != nil {
+		c.queueClusterEvent(nil, pgNew, EventSync)
+		return
+	}
+
 	if pgOld != nil && pgNew != nil {
 		clusterName := util.NameFromMeta(pgNew.ObjectMeta)
 
