@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	batchv1 "k8s.io/api/batch/v1"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -35,6 +36,29 @@ import (
 var patroniLogger = logrus.New().WithField("test", "patroni")
 var acidClientSet = fakeacidv1.NewSimpleClientset()
 var clientSet = fake.NewSimpleClientset()
+
+func TestDeleteLogicalBackupJobWithoutCachedJob(t *testing.T) {
+	const (
+		namespace   = "default"
+		clusterName = "acid-test"
+		prefix      = "logical-backup-"
+	)
+	cronJobName := prefix + clusterName
+	cronClient := fake.NewSimpleClientset(&batchv1.CronJob{
+		ObjectMeta: metav1.ObjectMeta{Name: cronJobName, Namespace: namespace},
+	})
+	cluster := &Cluster{
+		Postgresql:    acidv1.Postgresql{ObjectMeta: metav1.ObjectMeta{Name: clusterName, Namespace: namespace}},
+		Config:        Config{OpConfig: config.Config{LogicalBackup: config.LogicalBackup{LogicalBackupJobPrefix: prefix}}},
+		KubeClient:    k8sutil.KubernetesClient{CronJobsGetter: cronClient.BatchV1()},
+		kubeResources: kubeResources{LogicalBackupJob: nil},
+		logger:        logrus.New().WithField("test", "delete-logical-backup-job"),
+	}
+
+	assert.NoError(t, cluster.deleteLogicalBackupJob())
+	_, err := cronClient.BatchV1().CronJobs(namespace).Get(context.TODO(), cronJobName, metav1.GetOptions{})
+	assert.True(t, k8sutil.ResourceNotFound(err), "cron job should be deleted: %v", err)
+}
 
 func newMockPod(ip string) *v1.Pod {
 	return &v1.Pod{

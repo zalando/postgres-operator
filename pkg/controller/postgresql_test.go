@@ -8,7 +8,9 @@ import (
 
 	acidv1 "github.com/zalando/postgres-operator/v2/pkg/apis/acid.zalan.do/v1"
 	"github.com/zalando/postgres-operator/v2/pkg/spec"
+	"github.com/zalando/postgres-operator/v2/pkg/util"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/cache"
 )
 
@@ -168,6 +170,90 @@ func newPostgresqlTestControllerWithQueues() *Controller {
 	return c
 }
 
+func TestSyncedManifestUIDMustMatchEvent(t *testing.T) {
+	eventUID := types.UID("event-cluster")
+	latest := testPostgresqlOwnedBy("postgresql-test")
+	latest.UID = types.UID("recreated-cluster")
+
+	if manifestUIDMatchesEvent(latest, eventUID) {
+		t.Fatal("manifestUIDMatchesEvent should reject a recreated cluster")
+	}
+}
+
+func TestDeletionTimestampFromSpecsUsesLatestManifest(t *testing.T) {
+	deletedAt := metav1.NewTime(time.Now())
+	cached := testPostgresqlOwnedBy("postgresql-test")
+	latest := cached.DeepCopy()
+	latest.DeletionTimestamp = &deletedAt
+
+	got := deletionTimestampFromSpecs(*cached, *latest)
+	if got == nil || !got.Equal(&deletedAt) {
+		t.Fatalf("deletionTimestampFromSpecs() = %v, want %v", got, deletedAt)
+	}
+}
+
+func TestDeletionTimestampFromSpecsIgnoresOldClusterUID(t *testing.T) {
+	deletedAt := metav1.NewTime(time.Now())
+	cached := testPostgresqlOwnedBy("postgresql-test")
+	cached.UID = types.UID("old-cluster")
+	cached.DeletionTimestamp = &deletedAt
+
+	latest := testPostgresqlOwnedBy("postgresql-test")
+	latest.UID = types.UID("new-cluster")
+
+	got := deletionTimestampFromSpecs(*cached, *latest)
+	if got != nil {
+		t.Fatalf("deletionTimestampFromSpecs() reused timestamp across UID change: %v", got)
+	}
+}
+
+func TestPeriodicRepairQueuesClusterKeyOnly(t *testing.T) {
+	c := newPostgresqlTestControllerWithQueues()
+	pg := testPostgresqlOwnedBy("postgresql-test")
+
+	c.queueClusterEvent(nil, pg, EventRepair)
+
+	events := c.clusterEventStores[0].List()
+	if len(events) != 1 {
+		t.Fatalf("repair should queue exactly one event, queued %d", len(events))
+	}
+	event, ok := events[0].(ClusterEvent)
+	if !ok {
+		t.Fatalf("queued object is not a ClusterEvent: %T", events[0])
+	}
+	if event.NewSpec != nil || event.OldSpec != nil {
+		t.Errorf("periodic repair should not cache manifests, got old=%+v new=%+v", event.OldSpec, event.NewSpec)
+	}
+	if event.ClusterName != util.NameFromMeta(pg.ObjectMeta) {
+		t.Errorf("repair cluster name = %+v, want %+v", event.ClusterName, util.NameFromMeta(pg.ObjectMeta))
+	}
+}
+
+func TestPeriodicSyncQueuesClusterKeyOnly(t *testing.T) {
+	c := newPostgresqlTestControllerWithQueues()
+	pg := testPostgresqlOwnedBy("postgresql-test")
+
+	c.queueClusterEvent(nil, pg, EventSync)
+
+	events := c.clusterEventStores[0].List()
+	if len(events) != 1 {
+		t.Fatalf("sync should queue exactly one event, queued %d", len(events))
+	}
+	event, ok := events[0].(ClusterEvent)
+	if !ok {
+		t.Fatalf("queued object is not a ClusterEvent: %T", events[0])
+	}
+	if event.NewSpec != nil {
+		t.Errorf("periodic sync should not cache the manifest, got %+v", event.NewSpec)
+	}
+	if event.OldSpec != nil {
+		t.Errorf("periodic sync should not cache an old manifest, got %+v", event.OldSpec)
+	}
+	if event.ClusterName != util.NameFromMeta(pg.ObjectMeta) {
+		t.Errorf("sync cluster name = %+v, want %+v", event.ClusterName, util.NameFromMeta(pg.ObjectMeta))
+	}
+}
+
 func testPostgresqlOwnedBy(controller string) *acidv1.Postgresql {
 	return &acidv1.Postgresql{
 		ObjectMeta: metav1.ObjectMeta{
@@ -237,8 +323,11 @@ func TestPostgresqlUpdateQueuesSyncWhenClusterIsAdopted(t *testing.T) {
 	if event.OldSpec != nil {
 		t.Errorf("there is no trustworthy old spec on adoption, got %+v", event.OldSpec)
 	}
-	if event.NewSpec == nil || event.NewSpec.Name != "acid-test" {
-		t.Errorf("the new spec should be the adopted cluster, got %+v", event.NewSpec)
+	if event.NewSpec != nil {
+		t.Errorf("adoption sync should not cache the manifest, got %+v", event.NewSpec)
+	}
+	if event.ClusterName != util.NameFromMeta(testPostgresqlOwnedBy("postgresql-test").ObjectMeta) {
+		t.Errorf("adoption sync should carry the cluster key, got %+v", event.ClusterName)
 	}
 }
 
