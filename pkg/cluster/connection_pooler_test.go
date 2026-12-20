@@ -16,7 +16,6 @@ import (
 	"github.com/zalando/postgres-operator/v2/pkg/util/constants"
 	"github.com/zalando/postgres-operator/v2/pkg/util/k8sutil"
 
-	"github.com/zalando/postgres-operator/v2/pkg/spec"
 	appsv1 "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -391,15 +390,6 @@ func TestConnectionPoolerAdmittedIRSA(t *testing.T) {
 				}
 				if err := clientSet.Tracker().Add(replacement); err != nil {
 					return true, nil, err
-				}
-				c.podSubscribersMu.RLock()
-				ch := c.podSubscribers[spec.NamespacedName{Name: oldPod.Name, Namespace: "default"}]
-				c.podSubscribersMu.RUnlock()
-				if ch != nil {
-					go func() {
-						ch <- PodEvent{EventType: PodEventDelete, PrevPod: oldPod}
-						ch <- PodEvent{EventType: PodEventAdd, CurPod: newPod}
-					}()
 				}
 				return true, nil, nil
 			})
