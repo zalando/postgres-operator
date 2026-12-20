@@ -18,6 +18,8 @@ import (
 	policyv1 "k8s.io/api/policy/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/cache"
 
 	"github.com/sirupsen/logrus"
 	acidzalando "github.com/zalando/postgres-operator/v2/pkg/apis/acid.zalan.do"
@@ -341,40 +343,77 @@ func (c *Cluster) annotationsSet(annotations map[string]string) map[string]strin
 	return nil
 }
 
-func (c *Cluster) waitForPodLabel(podEvents chan PodEvent, stopCh chan struct{}, role *PostgresRole) (*v1.Pod, error) {
-	timeout := time.After(c.OpConfig.PodLabelWaitTimeout.Duration)
+func (c *Cluster) waitForPodState(ctx context.Context, subscriber *podSubscription, stopCh <-chan struct{}, matches func(*v1.Pod) bool) (*v1.Pod, error) {
+	if c.PodInformer == nil {
+		return nil, fmt.Errorf("pod informer is not configured")
+	}
+	syncCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		select {
+		case <-stopCh:
+			cancel()
+		case <-syncCtx.Done():
+		}
+	}()
+	if !cache.WaitForCacheSync(syncCtx.Done(), c.PodInformer.HasSynced) {
+		return nil, fmt.Errorf("pod informer cache synchronization cancelled or timed out")
+	}
 	for {
 		select {
-		case podEvent := <-podEvents:
-			podRole := PostgresRole(podEvent.CurPod.Labels[c.OpConfig.PodRoleLabel])
-
-			if role == nil {
-				if podRole == Master || podRole == Replica {
-					return podEvent.CurPod, nil
-				}
-			} else if *role == podRole {
-				return podEvent.CurPod, nil
-			}
-		case <-timeout:
-			return nil, fmt.Errorf("pod label wait timeout")
 		case <-stopCh:
-			return nil, fmt.Errorf("pod label wait cancelled")
+			return nil, fmt.Errorf("pod wait cancelled")
+		default:
+		}
+		if err := syncCtx.Err(); err != nil {
+			return nil, err
+		}
+		obj, exists, err := c.PodInformer.GetStore().GetByKey(subscriber.name.String())
+		if err != nil {
+			return nil, err
+		}
+		var pod *v1.Pod
+		if exists {
+			pod = obj.(*v1.Pod)
+		}
+		if matches(pod) {
+			if pod != nil {
+				pod = pod.DeepCopy()
+			}
+			return pod, nil
+		}
+		select {
+		case <-subscriber.notify:
+		case <-syncCtx.Done():
+			return nil, syncCtx.Err()
 		}
 	}
 }
 
-func (c *Cluster) waitForPodDeletion(podEvents chan PodEvent) error {
-	timeout := time.After(c.OpConfig.PodDeletionWaitTimeout.Duration)
-	for {
-		select {
-		case podEvent := <-podEvents:
-			if podEvent.EventType == PodEventDelete {
-				return nil
-			}
-		case <-timeout:
-			return fmt.Errorf("pod deletion wait timeout")
+func (c *Cluster) waitForPodLabel(subscriber *podSubscription, stopCh <-chan struct{}, role *PostgresRole, oldUID types.UID) (*v1.Pod, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), c.OpConfig.PodLabelWaitTimeout.Duration)
+	defer cancel()
+	pod, err := c.waitForPodState(ctx, subscriber, stopCh, func(pod *v1.Pod) bool {
+		if pod == nil || pod.DeletionTimestamp != nil || (oldUID != "" && pod.UID == oldUID) {
+			return false
 		}
+		podRole := PostgresRole(pod.Labels[c.OpConfig.PodRoleLabel])
+		return (role == nil && (podRole == Master || podRole == Replica)) || (role != nil && *role == podRole)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("pod label wait cancelled or timed out: %w", err)
 	}
+	return pod, nil
+}
+
+func (c *Cluster) waitForPodDeletion(ctx context.Context, subscriber *podSubscription, uid types.UID) error {
+	_, err := c.waitForPodState(ctx, subscriber, nil, func(pod *v1.Pod) bool {
+		return pod == nil || pod.UID != uid
+	})
+	if err != nil {
+		return fmt.Errorf("pod deletion wait cancelled or timed out: %w", err)
+	}
+	return nil
 }
 
 func (c *Cluster) waitStatefulsetReady() error {
