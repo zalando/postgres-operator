@@ -1377,6 +1377,7 @@ func (c *Cluster) processPodEvent(obj interface{}, isInInitialList bool) error {
 	c.podSubscribersMu.RLock()
 	for subscriber := range c.podSubscribers[spec.NamespacedName(event.PodName)] {
 		select {
+		// wake up signal
 		case subscriber.notify <- struct{}{}:
 		default:
 		}
@@ -1885,8 +1886,8 @@ func (c *Cluster) Switchover(curMaster *v1.Pod, candidate spec.NamespacedName, s
 	var err error
 
 	stopCh := make(chan struct{})
-	ch := c.registerPodSubscriber(candidate)
-	defer c.unregisterPodSubscriber(ch)
+	subscriber := c.registerPodSubscriber(candidate)
+	defer c.unregisterPodSubscriber(subscriber)
 	defer close(stopCh)
 
 	var scheduled_at string
@@ -1906,7 +1907,7 @@ func (c *Cluster) Switchover(curMaster *v1.Pod, candidate spec.NamespacedName, s
 		c.logger.Debugf("successfully switched over from %q to %q", curMaster.Name, candidate)
 		c.eventRecorder.Eventf(c.GetReference(), v1.EventTypeNormal, "Switchover", "Successfully switched over from %q to %q", curMaster.Name, candidate)
 		role := Master
-		_, err = c.waitForPodLabel(ch, stopCh, &role, "")
+		_, err = c.waitForPodLabel(subscriber, stopCh, &role, "")
 		if err != nil {
 			err = fmt.Errorf("could not get master pod label: %v", err)
 		}

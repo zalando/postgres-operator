@@ -132,8 +132,8 @@ func (c *Cluster) deletePods() error {
 
 func (c *Cluster) deletePod(podName spec.NamespacedName) error {
 	c.setProcessName("deleting pod %q", podName)
-	ch := c.registerPodSubscriber(podName)
-	defer c.unregisterPodSubscriber(ch)
+	subscriber := c.registerPodSubscriber(podName)
+	defer c.unregisterPodSubscriber(subscriber)
 
 	ctx, cancel := context.WithTimeout(context.Background(), c.OpConfig.PodDeletionWaitTimeout.Duration)
 	defer cancel()
@@ -153,7 +153,7 @@ func (c *Cluster) deletePod(podName spec.NamespacedName) error {
 		}
 	}
 
-	return c.waitForPodDeletion(ctx, ch, pod.UID)
+	return c.waitForPodDeletion(ctx, subscriber, pod.UID)
 }
 
 type podSubscription struct {
@@ -432,8 +432,8 @@ func (c *Cluster) allPodsRunning(pods []v1.Pod) bool {
 
 func (c *Cluster) recreatePod(podName spec.NamespacedName) (*v1.Pod, error) {
 	stopCh := make(chan struct{})
-	ch := c.registerPodSubscriber(podName)
-	defer c.unregisterPodSubscriber(ch)
+	subscriber := c.registerPodSubscriber(podName)
+	defer c.unregisterPodSubscriber(subscriber)
 	defer close(stopCh)
 
 	ctx, cancel := context.WithTimeout(context.Background(), c.OpConfig.PodDeletionWaitTimeout.Duration)
@@ -454,11 +454,19 @@ func (c *Cluster) recreatePod(podName spec.NamespacedName) (*v1.Pod, error) {
 				return nil, fmt.Errorf("could not delete pod: %w", err)
 			}
 		}
-		if err := c.waitForPodDeletion(ctx, ch, oldUID); err != nil {
+		if err := c.waitForPodDeletion(ctx, subscriber, oldUID); err != nil {
 			return nil, err
 		}
+	} else if c.PodInformer != nil {
+		cachedPod, exists, err := c.PodInformer.GetStore().GetByKey(podName.String())
+		if err != nil {
+			return nil, fmt.Errorf("could not get cached pod before recreation: %w", err)
+		}
+		if exists {
+			oldUID = cachedPod.(*v1.Pod).UID
+		}
 	}
-	pod, err := c.waitForPodLabel(ch, stopCh, nil, oldUID)
+	pod, err := c.waitForPodLabel(subscriber, stopCh, nil, oldUID)
 	if err != nil {
 		return nil, err
 	}

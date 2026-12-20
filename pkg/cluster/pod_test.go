@@ -312,6 +312,34 @@ func TestPodCleanupCurrentState(t *testing.T) {
 	})
 }
 
+func TestRecreatePodIgnoresStaleInformerPod(t *testing.T) {
+	podName := spec.NamespacedName{Namespace: "default", Name: "acid-test-0"}
+	c := newPodWaitCluster(t)
+	c.OpConfig.PodLabelWaitTimeout.Duration = time.Second
+	stalePod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Namespace: podName.Namespace,
+		Name:      podName.Name,
+		UID:       "old",
+		Labels:    map[string]string{"spilo-role": "replica"},
+	}}
+	updateTestPodState(t, c, stalePod, PodEventAdd)
+	replacement := stalePod.DeepCopy()
+	replacement.UID = "new"
+
+	go func() {
+		<-time.After(50 * time.Millisecond)
+		updateTestPodState(t, c, replacement, PodEventAdd)
+	}()
+
+	got, err := c.recreatePod(podName)
+	if err != nil {
+		t.Fatalf("failed to wait for replacement pod: %v", err)
+	}
+	if got.UID != replacement.UID {
+		t.Fatalf("expected replacement UID %q, got %q", replacement.UID, got.UID)
+	}
+}
+
 func TestPodWaitInformerReconnect(t *testing.T) {
 	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "acid-test-0", UID: "old"}}
 	client := k8sfake.NewSimpleClientset(pod)
