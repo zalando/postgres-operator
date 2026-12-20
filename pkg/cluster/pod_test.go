@@ -302,12 +302,22 @@ func TestPodCleanupCurrentState(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
-	t.Run("recreation of absent pod", func(t *testing.T) {
-		c := newPodWaitCluster(t)
-		pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: name.Namespace, Name: name.Name, UID: "new", Labels: map[string]string{"spilo-role": "replica"}}}
-		updateTestPodState(t, c, pod, PodEventAdd)
-		if got, err := c.recreatePod(name); err != nil || got.UID != pod.UID {
-			t.Fatalf("expected existing replacement: pod=%v, error=%v", got, err)
+	t.Run("recreation waits for replacement", func(t *testing.T) {
+		oldPod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: name.Namespace, Name: name.Name, UID: "old"}}
+		replacement := oldPod.DeepCopy()
+		replacement.UID = "new"
+		replacement.Labels = map[string]string{"spilo-role": "replica"}
+		client := k8sfake.NewSimpleClientset(oldPod)
+		c := newPodWaitCluster(t, oldPod)
+		c.KubeClient.PodsGetter = client.CoreV1()
+		client.PrependReactor("delete", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			updateTestPodState(t, c, oldPod, PodEventDelete)
+			updateTestPodState(t, c, replacement, PodEventAdd)
+			return true, nil, nil
+		})
+
+		if got, err := c.recreatePod(name); err != nil || got.UID != replacement.UID {
+			t.Fatalf("expected replacement pod: pod=%v, error=%v", got, err)
 		}
 	})
 }

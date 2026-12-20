@@ -798,12 +798,9 @@ func (c *Cluster) patchLogicalBackupJob(newJob *batchv1.CronJob) error {
 }
 
 func (c *Cluster) deleteLogicalBackupJob() error {
-	if c.LogicalBackupJob == nil {
-		return nil
-	}
 	c.logger.Info("removing the logical backup job")
 
-	err := c.KubeClient.CronJobsGetter.CronJobs(c.LogicalBackupJob.Namespace).Delete(context.TODO(), c.getLogicalBackupJobName(), c.deleteOptions)
+	err := c.KubeClient.CronJobsGetter.CronJobs(c.Namespace).Delete(context.TODO(), c.getLogicalBackupJobName(), c.deleteOptions)
 	if k8sutil.ResourceNotFound(err) {
 		c.logger.Debugf("logical backup cron job %q has already been deleted", c.getLogicalBackupJobName())
 	} else if err != nil {

@@ -126,10 +126,15 @@ func (c *Cluster) Sync(newSpec *acidv1.Postgresql) error {
 
 	// create a logical backup job unless we are running without pods or disable that feature explicitly
 	if c.Spec.EnableLogicalBackup && c.getNumberOfInstances(&c.Spec) > 0 {
-
 		c.logger.Debug("syncing logical backup job")
 		if err = c.syncLogicalBackupJob(); err != nil {
 			err = fmt.Errorf("could not sync the logical backup job: %v", err)
+			return err
+		}
+	} else if !c.Spec.EnableLogicalBackup {
+		c.logger.Debug("deleting disabled logical backup job")
+		if err = c.deleteLogicalBackupJob(); err != nil {
+			err = fmt.Errorf("could not delete the logical backup job: %v", err)
 			return err
 		}
 	}

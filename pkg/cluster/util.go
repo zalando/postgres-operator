@@ -651,6 +651,16 @@ func (c *Cluster) setSpec(newSpec *acidv1.Postgresql) {
 	c.specMu.Unlock()
 }
 
+// RefreshObjectMeta updates only the Kubernetes metadata of the cached spec.
+func (c *Cluster) RefreshObjectMeta(newSpec *acidv1.Postgresql) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.specMu.Lock()
+	c.Postgresql.ObjectMeta = *newSpec.ObjectMeta.DeepCopy()
+	c.specMu.Unlock()
+}
+
 // GetSpec returns a copy of the operator-side spec of a Postgres cluster in a thread-safe manner
 func (c *Cluster) GetSpec() (*acidv1.Postgresql, error) {
 	c.specMu.RLock()
