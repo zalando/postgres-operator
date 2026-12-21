@@ -17,6 +17,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/kubernetes/fake"
 )
 
@@ -775,6 +776,82 @@ func TestConnectionPoolerPodSpec(t *testing.T) {
 				t.Errorf("%s [%s]: Pod spec is incorrect, %+v",
 					testName, tt.subTest, err)
 			}
+		}
+	}
+}
+
+func TestConnectionPoolerTopologySpreadConstraints(t *testing.T) {
+	zoneConstraint := v1.TopologySpreadConstraint{
+		MaxSkew:           1,
+		TopologyKey:       "topology.kubernetes.io/zone",
+		WhenUnsatisfiable: v1.DoNotSchedule,
+	}
+
+	tests := []struct {
+		subTest      string
+		constraints  []v1.TopologySpreadConstraint
+		antiAffinity bool
+	}{
+		{
+			subTest: "no topology spread constraints",
+		},
+		{
+			subTest:     "constraints are applied with the pooler's labels",
+			constraints: []v1.TopologySpreadConstraint{zoneConstraint},
+		},
+		{
+			subTest:      "constraints are applied along with pod anti-affinity",
+			constraints:  []v1.TopologySpreadConstraint{zoneConstraint},
+			antiAffinity: true,
+		},
+	}
+
+	for _, tt := range tests {
+		cluster := New(
+			Config{
+				OpConfig: config.Config{
+					Resources: config.Resources{
+						PodRoleLabel: "spilo-role",
+					},
+					EnablePodAntiAffinity:      tt.antiAffinity,
+					PodAntiAffinityTopologyKey: "kubernetes.io/hostname",
+				},
+			}, k8sutil.KubernetesClient{}, acidv1.Postgresql{}, logger, eventRecorder)
+		cluster.Name = "acid-test-cluster"
+		cluster.Namespace = "default"
+		cluster.Spec = acidv1.PostgresSpec{
+			ConnectionPooler:          &acidv1.ConnectionPooler{},
+			TopologySpreadConstraints: tt.constraints,
+		}
+
+		for _, role := range [2]PostgresRole{Master, Replica} {
+			t.Run(fmt.Sprintf("%s/%s", tt.subTest, role), func(t *testing.T) {
+				podTemplate, err := cluster.generateConnectionPoolerPodTemplate(role)
+				assert.NoError(t, err)
+
+				constraints := podTemplate.Spec.TopologySpreadConstraints
+				assert.Len(t, constraints, len(tt.constraints), "unexpected number of topology spread constraints")
+
+				for i, constraint := range constraints {
+					assert.Equal(t, tt.constraints[i].MaxSkew, constraint.MaxSkew)
+					assert.Equal(t, tt.constraints[i].TopologyKey, constraint.TopologyKey)
+					assert.Equal(t, tt.constraints[i].WhenUnsatisfiable, constraint.WhenUnsatisfiable)
+					if assert.NotNil(t, constraint.LabelSelector, "constraint must have a label selector") {
+						assert.Equal(t, cluster.connectionPoolerLabels(role, true).MatchLabels, constraint.LabelSelector.MatchLabels,
+							"constraint must select the pooler pods")
+						assert.NotEqual(t, labels.Set(cluster.labelsSet(true)), labels.Set(constraint.LabelSelector.MatchLabels),
+							"constraint must not select the Spilo pods")
+					}
+				}
+
+				if len(tt.constraints) > 0 {
+					assert.Nil(t, cluster.Spec.TopologySpreadConstraints[0].LabelSelector,
+						"generating the pod template must not mutate the spec")
+				}
+				if tt.antiAffinity {
+					assert.NotNil(t, podTemplate.Spec.Affinity, "pod anti-affinity must be kept")
+				}
+			})
 		}
 	}
 }
