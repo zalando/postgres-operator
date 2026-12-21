@@ -7,13 +7,13 @@ import (
 	"math"
 	"sort"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/Masterminds/semver/v3"
 
 	appsv1 "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
@@ -54,34 +54,6 @@ func (c *Cluster) getRolePods(role PostgresRole) ([]v1.Pod, error) {
 	return pods.Items, nil
 }
 
-// getRollingUpdateReason returns the reason for the rolling update based on the comparison result.
-func (c *Cluster) getRollingUpdateReason(cmp *compareStatefulsetResult) string {
-	// if the only reason is a Spilo image update and lazy update is enabled
-	// provide a different message so a different pod annotation is used
-	if c.OpConfig.EnableLazySpiloUpgrade && isImageDiffOnly(cmp.reasons) {
-		return rollingUpdateLazyUpgradeValue
-	}
-	return "pod changes"
-}
-
-// isImageDiffOnly tells if a changed Spilo image is the only semantic difference.
-// It is reported twice - once for the statefulset and once for the container diff.
-func isImageDiffOnly(reasons []string) bool {
-	if len(reasons) != 2 {
-		return false
-	}
-	statefulsetDiff, containerDiff := false, false
-	for _, reason := range reasons {
-		switch {
-		case reason == lazySpiloUpdateReason:
-			statefulsetDiff = true
-		case strings.Contains(reason, containerImageDiffReason):
-			containerDiff = true
-		}
-	}
-	return statefulsetDiff && containerDiff
-}
-
 // getRollingUpdateAnnotationFromPod returns the value of the rollingUpdate annotation from the given pod
 func (c *Cluster) getRollingUpdateAnnotationFromPod(pod *v1.Pod) string {
 	return pod.GetAnnotations()[rollingUpdatePodAnnotationKey]
@@ -98,9 +70,6 @@ func (c *Cluster) markRollingUpdateForPod(pod *v1.Pod, msg string) error {
 	c.logger.Infof("mark rolling update annotation for %s: reason %s", pod.Name, msg)
 	annotations := make(map[string]string)
 	annotationValue := strconv.FormatBool(true)
-	if msg == rollingUpdateLazyUpgradeValue {
-		annotationValue = rollingUpdateLazyUpgradeValue
-	}
 	annotations[rollingUpdatePodAnnotationKey] = annotationValue
 
 	patchData, err := metaAnnotationsPatch(annotations)
@@ -163,42 +132,57 @@ func (c *Cluster) deletePods() error {
 
 func (c *Cluster) deletePod(podName spec.NamespacedName) error {
 	c.setProcessName("deleting pod %q", podName)
-	ch := c.registerPodSubscriber(podName)
-	defer c.unregisterPodSubscriber(podName)
+	subscriber := c.registerPodSubscriber(podName)
+	defer c.unregisterPodSubscriber(subscriber)
 
-	if err := c.KubeClient.Pods(podName.Namespace).Delete(context.TODO(), podName.Name, c.deleteOptions); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), c.OpConfig.PodDeletionWaitTimeout.Duration)
+	defer cancel()
+	pods := c.KubeClient.Pods(podName.Namespace)
+	pod, err := pods.Get(ctx, podName.Name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
 		return err
 	}
+	options := c.deleteOptions
+	options.Preconditions = &metav1.Preconditions{UID: &pod.UID}
+	if pod.DeletionTimestamp == nil {
+		if err := pods.Delete(ctx, podName.Name, options); err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+	}
 
-	return c.waitForPodDeletion(ch)
+	return c.waitForPodDeletion(ctx, subscriber, pod.UID)
 }
 
-func (c *Cluster) unregisterPodSubscriber(podName spec.NamespacedName) {
-	c.logger.Debugf("unsubscribing from pod %q events", podName)
+type podSubscription struct {
+	name   spec.NamespacedName
+	notify chan struct{}
+}
+
+func (c *Cluster) unregisterPodSubscriber(subscriber *podSubscription) {
 	c.podSubscribersMu.Lock()
 	defer c.podSubscribersMu.Unlock()
 
-	ch, ok := c.podSubscribers[podName]
-	if !ok {
-		panic("subscriber for pod '" + podName.String() + "' is not found")
+	delete(c.podSubscribers[subscriber.name], subscriber)
+	if len(c.podSubscribers[subscriber.name]) == 0 {
+		delete(c.podSubscribers, subscriber.name)
 	}
-
-	delete(c.podSubscribers, podName)
-	close(ch)
 }
 
-func (c *Cluster) registerPodSubscriber(podName spec.NamespacedName) chan PodEvent {
+func (c *Cluster) registerPodSubscriber(podName spec.NamespacedName) *podSubscription {
 	c.logger.Debugf("subscribing to pod %q", podName)
 	c.podSubscribersMu.Lock()
 	defer c.podSubscribersMu.Unlock()
 
-	ch := make(chan PodEvent)
-	if _, ok := c.podSubscribers[podName]; ok {
-		panic("pod '" + podName.String() + "' is already subscribed")
+	subscriber := &podSubscription{name: podName, notify: make(chan struct{}, 1)}
+	if c.podSubscribers[podName] == nil {
+		c.podSubscribers[podName] = make(map[*podSubscription]struct{})
 	}
-	c.podSubscribers[podName] = ch
+	c.podSubscribers[podName][subscriber] = struct{}{}
 
-	return ch
+	return subscriber
 }
 
 func (c *Cluster) movePodFromEndOfLifeNode(pod *v1.Pod) (*v1.Pod, error) {
@@ -448,29 +432,41 @@ func (c *Cluster) allPodsRunning(pods []v1.Pod) bool {
 
 func (c *Cluster) recreatePod(podName spec.NamespacedName) (*v1.Pod, error) {
 	stopCh := make(chan struct{})
-	ch := c.registerPodSubscriber(podName)
-	defer c.unregisterPodSubscriber(podName)
+	subscriber := c.registerPodSubscriber(podName)
+	defer c.unregisterPodSubscriber(subscriber)
 	defer close(stopCh)
 
-	err := retryutil.Retry(1*time.Second, 5*time.Second,
-		func() (bool, error) {
-			err2 := c.KubeClient.Pods(podName.Namespace).Delete(
-				context.TODO(),
-				podName.Name,
-				c.deleteOptions)
-			if err2 != nil {
-				return false, err2
+	ctx, cancel := context.WithTimeout(context.Background(), c.OpConfig.PodDeletionWaitTimeout.Duration)
+	defer cancel()
+	pods := c.KubeClient.Pods(podName.Namespace)
+	oldPod, err := pods.Get(ctx, podName.Name, metav1.GetOptions{})
+	if err != nil && !apierrors.IsNotFound(err) {
+		return nil, fmt.Errorf("could not get pod before recreation: %w", err)
+	}
+	var oldUID types.UID
+	if err == nil {
+		oldUID = oldPod.UID
+		deleteOptions := c.deleteOptions
+		deleteOptions.Preconditions = &metav1.Preconditions{UID: &oldUID}
+		if oldPod.DeletionTimestamp == nil {
+			err = pods.Delete(ctx, podName.Name, deleteOptions)
+			if err != nil && !apierrors.IsNotFound(err) {
+				return nil, fmt.Errorf("could not delete pod: %w", err)
 			}
-			return true, nil
-		})
-	if err != nil {
-		return nil, fmt.Errorf("could not delete pod: %v", err)
+		}
+		if err := c.waitForPodDeletion(ctx, subscriber, oldUID); err != nil {
+			return nil, err
+		}
+	} else if c.PodInformer != nil {
+		cachedPod, exists, err := c.PodInformer.GetStore().GetByKey(podName.String())
+		if err != nil {
+			return nil, fmt.Errorf("could not get cached pod before recreation: %w", err)
+		}
+		if exists {
+			oldUID = cachedPod.(*v1.Pod).UID
+		}
 	}
-
-	if err := c.waitForPodDeletion(ch); err != nil {
-		return nil, err
-	}
-	pod, err := c.waitForPodLabel(ch, stopCh, nil)
+	pod, err := c.waitForPodLabel(subscriber, stopCh, nil, oldUID)
 	if err != nil {
 		return nil, err
 	}
@@ -511,11 +507,20 @@ func (c *Cluster) recreatePods(pods []v1.Pod, switchoverCandidates []spec.Namesp
 	}
 
 	if masterPod != nil {
+		masterPodName := util.NameFromMeta(masterPod.ObjectMeta)
 		// switchover if
 		// 1. we have not observed a new master pod when re-creating former replicas
 		// 2. we know possible switchover targets even when no replicas were recreated
 		// 3. the master pod is actually running (can't switchover a dead master)
+		// 4. the logical replication slot(s) lag is below the configured threshold
 		if newMasterPod == nil && len(replicas) > 0 && !podIsNotRunning(masterPod) {
+			laggingSlots, err := c.getLaggingLogicalReplicationSlots(&masterPodName, logicalReplicationSlotLagThreshold)
+			if err != nil {
+				return fmt.Errorf("could not check logical replication slot lag: %w", err)
+			}
+			if laggingSlots != "" {
+				return fmt.Errorf("postponing switchover, logical replication slot lag exceeds %d bytes (slot_name|lag_bytes): %s", logicalReplicationSlotLagThreshold, laggingSlots)
+			}
 			masterCandidate, err := c.getSwitchoverCandidate(masterPod)
 			if err != nil {
 				// do not recreate master now so it will keep the update annotation and switchover will be retried on next sync
@@ -527,13 +532,12 @@ func (c *Cluster) recreatePods(pods []v1.Pod, switchoverCandidates []spec.Namesp
 		} else if newMasterPod == nil && len(replicas) == 0 {
 			c.logger.Warningf("cannot perform switch over before re-creating the pod: no replicas")
 		} else if podIsNotRunning(masterPod) {
-			c.logger.Warningf("master pod %q is not running, skipping switchover and recreating directly",
-				util.NameFromMeta(masterPod.ObjectMeta))
+			c.logger.Warningf("master pod %q is not running, skipping switchover and recreating directly", masterPodName)
 		}
-		c.logger.Infof("recreating old master pod %q", util.NameFromMeta(masterPod.ObjectMeta))
+		c.logger.Infof("recreating old master pod %q", masterPodName)
 
-		if _, err := c.recreatePod(util.NameFromMeta(masterPod.ObjectMeta)); err != nil {
-			return fmt.Errorf("could not recreate old master pod %q: %v", util.NameFromMeta(masterPod.ObjectMeta), err)
+		if _, err := c.recreatePod(masterPodName); err != nil {
+			return fmt.Errorf("could not recreate old master pod %q: %v", masterPodName, err)
 		}
 	}
 

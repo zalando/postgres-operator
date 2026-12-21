@@ -189,7 +189,9 @@ func (c *Controller) processEvent(event ClusterEvent, isInInitialList bool) {
 
 	lg := c.logger.WithField("worker", event.WorkerID)
 
-	if event.EventType == EventAdd || event.EventType == EventSync || event.EventType == EventRepair {
+	if event.ClusterName != (spec.NamespacedName{}) {
+		clusterName = event.ClusterName
+	} else if event.EventType == EventAdd || event.EventType == EventSync || event.EventType == EventRepair {
 		clusterName = util.NameFromMeta(event.NewSpec.ObjectMeta)
 	} else {
 		clusterName = util.NameFromMeta(event.OldSpec.ObjectMeta)
@@ -206,6 +208,10 @@ func (c *Controller) processEvent(event ClusterEvent, isInInitialList bool) {
 	defer c.curWorkerCluster.Store(event.WorkerID, nil)
 
 	if event.EventType == EventRepair {
+		if !clusterFound {
+			lg.Warningln("cluster does not exist")
+			return
+		}
 		runRepair, lastOperationStatus := cl.NeedsRepair()
 		if !runRepair {
 			lg.Debugf("observed cluster status %s, repair is not required", lastOperationStatus)
@@ -213,9 +219,17 @@ func (c *Controller) processEvent(event ClusterEvent, isInInitialList bool) {
 		}
 		lg.Debugf("observed cluster status %s, running sync scan to repair the cluster", lastOperationStatus)
 		event.EventType = EventSync
-	} else if event.EventType != EventDelete {
+	} else if event.EventType != EventDelete && event.EventType != EventSync {
 		if err = c.submitRBACCredentials(event); err != nil {
 			c.logger.Warnf("pods and/or Patroni may misfunction due to the lack of permissions: %v", err)
+		}
+	}
+
+	if event.EventType == EventAdd && clusterFound && event.NewSpec.ObjectMeta.UID == cl.ObjectMeta.UID {
+		if eventType := initialAddEventType(&cl.Postgresql, event.NewSpec); eventType != "" {
+			lg.Infof("received add event for Postgres cluster changed during startup")
+			event.EventType = eventType
+			event.OldSpec = cl.Postgresql.DeepCopy()
 		}
 	}
 
@@ -260,6 +274,25 @@ func (c *Controller) processEvent(event ClusterEvent, isInInitialList bool) {
 
 		lg.Infoln("cluster has been created")
 	case EventUpdate:
+		latestSpec, refreshErr := c.getLatestPostgresql(clusterName)
+		if refreshErr != nil {
+			lg.Errorf("could not refresh Postgresql manifest before update: %v", refreshErr)
+			return
+		}
+		if latestSpec.UID != event.OldSpec.UID {
+			lg.Debug("skipping update for a recreated cluster")
+			return
+		}
+		if latestSpec.Error != "" {
+			lg.Debugf("skipping update for invalid cluster: %s", latestSpec.Error)
+			return
+		}
+		if !c.hasOwnership(latestSpec) {
+			lg.Debug("skipping update for cluster no longer owned by this controller")
+			return
+		}
+		event.NewSpec = latestSpec
+
 		if !clusterFound {
 			lg.Warningln("cluster does not exist")
 			return
@@ -268,6 +301,7 @@ func (c *Controller) processEvent(event ClusterEvent, isInInitialList bool) {
 
 		// Check if this cluster has been marked for deletion
 		if !event.NewSpec.ObjectMeta.DeletionTimestamp.IsZero() {
+			cl.RefreshObjectMeta(event.NewSpec)
 			lg.Infof("cluster has a DeletionTimestamp of %s, starting deletion now.", event.NewSpec.ObjectMeta.DeletionTimestamp.Format(time.RFC3339))
 			if err = cl.Delete(); err != nil {
 				cl.Error = fmt.Sprintf("error deleting cluster and its resources: %v", err)
@@ -334,6 +368,28 @@ func (c *Controller) processEvent(event ClusterEvent, isInInitialList bool) {
 	case EventSync:
 		lg.Infof("syncing of the cluster started")
 
+		latestSpec, refreshErr := c.getLatestPostgresql(clusterName)
+		if refreshErr != nil {
+			lg.Errorf("could not refresh Postgresql manifest before sync: %v", refreshErr)
+			return
+		}
+		if !manifestUIDMatchesEvent(latestSpec, event.UID) {
+			lg.Debug("skipping sync for a recreated cluster")
+			return
+		}
+		if latestSpec.Error != "" {
+			lg.Debugf("skipping sync for invalid cluster: %s", latestSpec.Error)
+			return
+		}
+		if !c.hasOwnership(latestSpec) {
+			lg.Debug("skipping sync for cluster no longer owned by this controller")
+			return
+		}
+		event.NewSpec = latestSpec
+		if err = c.submitRBACCredentials(event); err != nil {
+			c.logger.Warnf("pods and/or Patroni may misfunction due to the lack of permissions: %v", err)
+		}
+
 		// no race condition because a cluster is always processed by single worker
 		if !clusterFound {
 			cl, err = c.addCluster(lg, clusterName, event.NewSpec)
@@ -346,8 +402,11 @@ func (c *Controller) processEvent(event ClusterEvent, isInInitialList bool) {
 		c.curWorkerCluster.Store(event.WorkerID, cl)
 
 		// has this cluster been marked as deleted already, then we shall start cleaning up
-		if !cl.ObjectMeta.DeletionTimestamp.IsZero() {
-			lg.Infof("cluster has a DeletionTimestamp of %s, starting deletion now.", cl.ObjectMeta.DeletionTimestamp.Format(time.RFC3339))
+		deletionTimestamp := deletionTimestampFromSpecs(cl.Postgresql, *latestSpec)
+		if !deletionTimestamp.IsZero() {
+			cl.RefreshObjectMeta(latestSpec)
+			deletionTimestamp = cl.ObjectMeta.DeletionTimestamp
+			lg.Infof("cluster has a DeletionTimestamp of %s, starting deletion now.", deletionTimestamp.Format(time.RFC3339))
 			if err = cl.Delete(); err != nil {
 				cl.Error = fmt.Sprintf("error deleting cluster and its resources: %v", err)
 				c.eventRecorder.Eventf(cl.GetReference(), v1.EventTypeWarning, "Delete", "%v", cl.Error)
@@ -481,12 +540,19 @@ func (c *Controller) queueClusterEvent(informerOldSpec, informerNewSpec *acidv1.
 
 	workerID := c.clusterWorkerID(clusterName)
 	clusterEvent := ClusterEvent{
-		EventTime: time.Now(),
-		EventType: eventType,
-		UID:       uid,
-		OldSpec:   informerOldSpec.Clone(),
-		NewSpec:   informerNewSpec.Clone(),
-		WorkerID:  workerID,
+		EventTime:   time.Now(),
+		EventType:   eventType,
+		UID:         uid,
+		ClusterName: clusterName,
+		WorkerID:    workerID,
+	}
+	if eventType != EventSync && eventType != EventRepair {
+		if informerOldSpec != nil {
+			clusterEvent.OldSpec = informerOldSpec.Clone()
+		}
+		if informerNewSpec != nil {
+			clusterEvent.NewSpec = informerNewSpec.Clone()
+		}
 	}
 
 	lg := c.logger.WithField("worker", workerID).WithField("cluster-name", clusterName)
@@ -528,12 +594,44 @@ func (c *Controller) queueClusterEvent(informerOldSpec, informerNewSpec *acidv1.
 	}
 }
 
+func deletionTimestampFromSpecs(cachedSpec acidv1.Postgresql, latestSpec acidv1.Postgresql) *metav1.Time {
+	if !latestSpec.ObjectMeta.DeletionTimestamp.IsZero() {
+		return latestSpec.ObjectMeta.DeletionTimestamp
+	}
+	if cachedSpec.UID == latestSpec.UID && !cachedSpec.ObjectMeta.DeletionTimestamp.IsZero() {
+		return cachedSpec.ObjectMeta.DeletionTimestamp
+	}
+	return nil
+}
+
+func manifestUIDMatchesEvent(latestSpec *acidv1.Postgresql, eventUID types.UID) bool {
+	return latestSpec.UID == eventUID
+}
+
+func (c *Controller) getLatestPostgresql(clusterName spec.NamespacedName) (*acidv1.Postgresql, error) {
+	latestSpec, err := c.KubeClient.PostgresqlsGetter.Postgresqls(clusterName.Namespace).Get(
+		context.TODO(), clusterName.Name, metav1.GetOptions{})
+	if err != nil {
+		return nil, err
+	}
+	return latestSpec.Clone(), nil
+}
+
 func (c *Controller) postgresqlAdd(obj interface{}) {
 	pg := c.postgresqlCheck(obj)
 	if pg != nil {
 		// We will not get multiple Add events for the same cluster
 		c.queueClusterEvent(nil, pg, EventAdd)
 	}
+}
+
+func initialAddEventType(current, added *acidv1.Postgresql) EventType {
+	if !reflect.DeepEqual(current.Spec, added.Spec) ||
+		!reflect.DeepEqual(current.Annotations, added.Annotations) ||
+		(current.DeletionTimestamp.IsZero() && !added.DeletionTimestamp.IsZero()) {
+		return EventUpdate
+	}
+	return ""
 }
 
 func (c *Controller) postgresqlUpdate(prev, cur interface{}) {

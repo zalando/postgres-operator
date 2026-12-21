@@ -45,6 +45,7 @@ class K8s:
         self.api = K8sApi()
         self.labels = labels
         self.namespace = namespace
+        self.last_operator_state_observation = "not queried"
 
     def get_pg_nodes(self, pg_cluster_name, namespace='default'):
         master_pod_node = ''
@@ -134,8 +135,10 @@ class K8s:
             name = pod.metadata.name
             pod_names.add(name)
             lines.append(
-                "Pod {}/{}: phase={}, node={}, pod_ip={}".format(
-                    namespace, name, pod.status.phase, pod.spec.node_name, pod.status.pod_ip
+                "Pod {}/{}: uid={}, phase={}, node={}, pod_ip={}, role={}, deleting={}, conditions={}".format(
+                    namespace, name, pod.metadata.uid, pod.status.phase, pod.spec.node_name,
+                    pod.status.pod_ip, (pod.metadata.labels or {}).get('spilo-role'),
+                    pod.metadata.deletion_timestamp, pod.status.conditions
                 )
             )
             for status in pod.status.init_container_statuses or []:
@@ -173,6 +176,7 @@ class K8s:
         except Exception as e:
             lines.append("Could not list Postgres StatefulSets: {}".format(e))
 
+        lines.append("Last operator status observation: {}".format(self.last_operator_state_observation))
         for pod in operator_pods:
             try:
                 log = self.api.core_v1.read_namespaced_pod_log(
@@ -447,10 +451,16 @@ class K8s:
     def get_operator_state(self):
         pod = self.get_operator_pod()
         if pod is None:
+            self.last_operator_state_observation = "no running operator pod"
             return None
         pod = pod.metadata.name
 
-        r = self.exec_with_kubectl(pod, "curl localhost:8080/workers/all/status/")
+        r = self.exec_with_kubectl(
+            pod, "curl --silent --show-error --fail-with-body --max-time 10 localhost:8080/workers/all/status/"
+        )
+        self.last_operator_state_observation = "pod={}, exit_code={}, stdout={!r}, stderr={!r}".format(
+            pod, r.returncode, r.stdout[:4096].decode(errors="replace"), r.stderr[:4096].decode(errors="replace")
+        )
         if not r.returncode == 0 or not r.stdout.decode()[0:1] == "{":
             return None
 
@@ -496,6 +506,17 @@ class K8s:
             return None
         return (pod.items[0].metadata.annotations or {}).get(
             "zalando-postgres-operator-rolling-update-required")
+
+    def get_pod_creation_timestamp(self, pod_name, namespace='default'):
+        '''
+        Get the creation timestamp of a pod to detect its recreation.
+        '''
+        pod = self.api.core_v1.list_namespaced_pod(
+            namespace, label_selector="statefulset.kubernetes.io/pod-name=" + pod_name)
+
+        if len(pod.items) == 0:
+            return None
+        return pod.items[0].metadata.creation_timestamp
 
     def get_cluster_pod(self, role, labels='application=spilo,cluster-name=acid-minimal-cluster', namespace='default'):
         labels = labels + ',spilo-role=' + role

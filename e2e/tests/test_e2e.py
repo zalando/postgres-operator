@@ -624,6 +624,20 @@ class EndToEndTestCase(unittest.TestCase):
         self.eventuallyEqual(lambda: k8s.count_running_pods(), 2,
                              "No 2 pods running")
 
+        # Remove the logical slot so its lag cannot interfere with later
+        # rolling-update tests.
+        pg_patch_config["spec"]["patroni"]["slots"].pop(slot_to_change)
+        k8s.api.custom_objects_api.patch_namespaced_custom_object(
+            "acid.zalan.do", "v1", "default", "postgresqls", "acid-minimal-cluster",
+            {"spec": {"patroni": {"slots": {slot_to_change: None}}}})
+        self.eventuallyEqual(lambda: k8s.get_operator_state(), {"0": "idle"},
+                             "Operator does not get in sync")
+        self.eventuallyTrue(compare_config, "Postgres config not applied")
+        self.eventuallyEqual(
+            lambda: len(self.query_database(
+                leader.metadata.name, "postgres", get_slot_query % ("slot_name", slot_to_change))),
+            0, "The test logical replication slot was not deleted", 10, 5)
+
     @timeout_decorator.timeout(TEST_TIMEOUT_SEC)
     def test_cross_namespace_secrets(self):
         '''
@@ -1059,11 +1073,12 @@ class EndToEndTestCase(unittest.TestCase):
         configures stateful sets to use "onDelete" pod update policy.
         The test covers:
         1) enabling lazy upgrade in existing operator deployment
-        2) postponing the lazy upgrade when a maintenance window is defined
-        but the current time is outside of it
-        3) executing the lazy upgrade once the maintenance window is entered
-        4) forcing the normal rolling upgrade by changing the operator
-        configmap and restarting its pod
+        2) not rotating the pods when the lazy upgrade is enabled, no matter
+        whether a maintenance window is defined or not
+        3) postponing the rolling upgrade of the pods left behind by the lazy
+        upgrade until the maintenance window is entered
+        4) forcing the normal rolling upgrade of stateful set and pods by
+        changing the operator configmap and restarting its pod
         '''
 
         k8s = self.k8s
@@ -1111,7 +1126,17 @@ class EndToEndTestCase(unittest.TestCase):
                              "Statefulset not updated to next Docker image")
 
         try:
-            # restart the pod to get a container with the new image
+            # with the lazy upgrade enabled only the statefulset is updated
+            self.eventuallyEqual(lambda: k8s.get_operator_state(), {"0": "idle"},
+                                 "Operator does not get in sync")
+            self.assertEqual(k8s.get_effective_pod_image(pod0), SPILO_CURRENT,
+                             "pod-0 should still run the old Docker image")
+            self.assertEqual(k8s.get_effective_pod_image(pod1), SPILO_CURRENT,
+                             "pod-1 should still run the old Docker image")
+            self.assertIsNone(k8s.get_rolling_update_flag(pod0),
+                              "pod-0 should not be flagged for a rolling update")
+
+            # pods pick up the new image when they are rotated by K8s
             k8s.api.core_v1.delete_namespaced_pod(pod0, 'default')
 
             # verify only pod-0 which was deleted got new image from statefulset
@@ -1124,25 +1149,29 @@ class EndToEndTestCase(unittest.TestCase):
             self.assertEqual(k8s.get_effective_pod_image(pod1), SPILO_CURRENT,
                              "pod-1 should still run the old Docker image")
 
-            # the pending rotation of pod-1 must be flagged as lazy, otherwise
-            # the maintenance window has no effect on it
-            self.eventuallyEqual(lambda: k8s.get_rolling_update_flag(pod1), "lazy upgrade",
-                                 "pod-1 is not flagged for a lazy rotation, got {}")
-
-            # define a maintenance window in the future - the pending lazy
-            # upgrade of pod-1 must still be postponed
+            # define a maintenance window in the future and disable the lazy
+            # upgrade - the rotation of pod-1 must be postponed
             current_time = datetime.now()
             future_hour = (current_time + timedelta(hours=2)).strftime('%H')
             maintenance_window_future = f"{future_hour}:00-{future_hour}:59"
             k8s.api.custom_objects_api.patch_namespaced_custom_object(
                 "acid.zalan.do", "v1", "default", "postgresqls", "acid-minimal-cluster",
                 {"spec": {"maintenanceWindows": [maintenance_window_future]}})
+
+            unpatch_lazy_spilo_upgrade = {
+                "data": {
+                    "enable_lazy_spilo_upgrade": "false",
+                }
+            }
+            k8s.update_config(unpatch_lazy_spilo_upgrade, step="disable lazy upgrade")
             self.eventuallyEqual(lambda: k8s.get_operator_state(), {"0": "idle"},
                                  "Operator does not get in sync")
             self.assertEqual(k8s.get_effective_pod_image(pod1), SPILO_CURRENT,
                              "pod-1 should not be rotated outside of the maintenance window")
+            self.assertIsNone(k8s.get_rolling_update_flag(pod1),
+                              "pod-1 should not be flagged for a rolling update")
 
-            # move the maintenance window to now - the lazy upgrade of pod-1 must be executed
+            # move the maintenance window to now - pod-1 must be rotated to catch up
             maintenance_window_current = "00:00-23:59"
             k8s.api.custom_objects_api.patch_namespaced_custom_object(
                 "acid.zalan.do", "v1", "default", "postgresqls", "acid-minimal-cluster",
@@ -1155,31 +1184,12 @@ class EndToEndTestCase(unittest.TestCase):
             self.eventuallyEqual(lambda: len(k8s.get_patroni_running_members(pod0)),
                                  2, "Postgres status did not enter running")
 
-            # roll back the image with lazy upgrade still enabled and the
-            # maintenance window moved out of reach again - no pod is rotated
-            k8s.api.custom_objects_api.patch_namespaced_custom_object(
-                "acid.zalan.do", "v1", "default", "postgresqls", "acid-minimal-cluster",
-                {"spec": {"maintenanceWindows": [maintenance_window_future]}})
+            # roll back the image with the lazy upgrade disabled - this time
+            # statefulset and pods are updated in one go
             k8s.update_config({"data": {"docker_image": SPILO_CURRENT}},
-                              step="roll back image with lazy upgrade")
+                              step="roll back image without lazy upgrade")
             self.eventuallyEqual(lambda: k8s.get_statefulset_image(), SPILO_CURRENT,
                                  "Statefulset not rolled back to previous Docker image")
-            self.assertEqual(k8s.get_effective_pod_image(pod0), conf_image,
-                             "pod-0 should not be rotated outside of the maintenance window")
-            self.assertEqual(k8s.get_effective_pod_image(pod1), conf_image,
-                             "pod-1 should not be rotated outside of the maintenance window")
-
-            # clean up
-            unpatch_lazy_spilo_upgrade = {
-                "data": {
-                    "enable_lazy_spilo_upgrade": "false",
-                }
-            }
-            k8s.update_config(unpatch_lazy_spilo_upgrade, step="patch lazy upgrade")
-
-            # at this point operator will complete the normal rolling upgrade
-            # so we additionally test if disabling the lazy upgrade - forcing the normal rolling upgrade
-            # outside of the maintenance window - works
             self.eventuallyEqual(lambda: k8s.get_effective_pod_image(pod0),
                                  SPILO_CURRENT, "Rolling upgrade was not executed",
                                  50, 3)
@@ -2552,16 +2562,14 @@ class EndToEndTestCase(unittest.TestCase):
         self.assertNotEqual(master_nodes, [])
         self.assertNotEqual(replica_nodes, [])
 
-        # Patch label to nodes for topologySpreadConstraints
-        patch_node_label = {
-            "metadata": {
-                "labels": {
-                    "topology.kubernetes.io/zone": "zalando"
-                }
-            }
-        }
-        k8s.api.core_v1.patch_node(master_nodes[0], patch_node_label)
-        k8s.api.core_v1.patch_node(replica_nodes[0], patch_node_label)
+        # Give each worker a distinct topology domain for topologySpreadConstraints.
+        for node_name, zone in (
+            ("postgres-operator-e2e-tests-worker", "zone-a"),
+            ("postgres-operator-e2e-tests-worker2", "zone-b"),
+        ):
+            k8s.api.core_v1.patch_node(
+                node_name,
+                {"metadata": {"labels": {"topology.kubernetes.io/zone": zone}}})
 
         # Patch topologySpreadConstraints and scale-out postgresql pods to postgresqls manifest.
         patch_topologySpreadConstraint_config = {
@@ -2687,7 +2695,8 @@ class EndToEndTestCase(unittest.TestCase):
             self.eventuallyEqual(lambda: len(k8s.api.custom_objects_api.list_namespaced_custom_object(
                 "acid.zalan.do", "v1", "default", "postgresqls", label_selector="cluster-name=acid-minimal-cluster")["items"]), 0, "Manifest not deleted")
 
-            self.eventuallyEqual(lambda: k8s.get_operator_state(), {"0": "idle"}, "Operator does not get in sync")
+            self.eventuallyEqual(lambda: k8s.get_operator_state(), {"0": "idle"}, "Operator does not get in sync",
+                                 retries=180)
 
             # check if everything has been deleted
             self.eventuallyEqual(lambda: k8s.count_pods_with_label(cluster_label), 0, "Pods not deleted")

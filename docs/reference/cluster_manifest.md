@@ -163,11 +163,11 @@ These parameters are grouped directly under  the `spec` key in the manifest.
 
 * **maintenanceWindows**
   a list which defines specific time frames when certain maintenance operations
-  such as automatic major upgrades or master pod migration are allowed to happen.
-  Accepted formats are "01:00-06:00" for daily maintenance windows or
-  "Sat:00:00-04:00" for specific days, with all times in UTC. Note, when the
-  global config option `enable_maintenance_windows` is false, the specified
-  windows will be ignored.
+  such as automatic major upgrades, Spilo image updates or master pod migration
+  are allowed to happen. Accepted formats are "01:00-06:00" for daily
+  maintenance windows or "Sat:00:00-04:00" for specific days, with all times in
+  UTC. Note, when the global config option `enable_maintenance_windows` is
+  false, the specified windows will be ignored.
 
 * **users**
   a map of usernames to user flags for the users that should be created in the
@@ -393,7 +393,9 @@ explanation of `ttl` and `loop_wait` parameters.
   could be reconfigured with the help of `patronictl edit-config`. It is the
   responsibility of a user to avoid clashes in names between replication slots
   automatically created by Patroni for cluster members and permanent replication
-  slots. Optional.
+  slots. When a slot is removed from the manifest, the operator retains the
+  pending deletion in memory and retries it if the configuration update
+  fails. Optional.
 
 * **synchronous_mode**
   Patroni `synchronous_mode` parameter value. The default is set to `false`. Optional.
