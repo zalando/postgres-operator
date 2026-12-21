@@ -1349,17 +1349,21 @@ func (c *Cluster) syncConnectionPoolerWorker(oldSpec, newSpec *acidv1.Postgresql
 		return nil, err
 	}
 	postgresAdmissionPending := c.irsaAdmissionPending
-	stalePoolerPods, err := c.podsRequiringIRSARotation(pods)
-	c.irsaAdmissionPending = postgresAdmissionPending || c.irsaAdmissionPending
+	stalePoolerPods, coolingDownPoolerPods, err := c.podsRequiringIRSARotation(pods)
 	if err != nil {
 		return nil, err
 	}
+	c.irsaAdmissionPending = postgresAdmissionPending || len(coolingDownPoolerPods) > 0
 	stalePoolerNames := make(map[string]bool)
 	for _, pod := range stalePoolerPods {
 		stalePoolerNames[pod.Name] = true
 	}
+	coolingDownPoolerNames := make(map[string]bool)
+	for _, pod := range coolingDownPoolerPods {
+		coolingDownPoolerNames[pod.Name] = true
+	}
 	for _, pod := range pods {
-		if c.podIRSAInjectionError(&pod) != nil && !stalePoolerNames[pod.Name] {
+		if coolingDownPoolerNames[pod.Name] {
 			continue
 		}
 		if stalePoolerNames[pod.Name] || c.getRollingUpdateAnnotationFromPod(&pod) == "true" {
@@ -1383,19 +1387,6 @@ func (c *Cluster) syncConnectionPoolerWorker(oldSpec, newSpec *acidv1.Postgresql
 			}
 		}
 	}
-	if len(stalePoolerPods) > 0 {
-		admitted, err := c.listPoolerPods(listOptions)
-		if err != nil {
-			return nil, err
-		}
-		c.irsaAdmissionPending = postgresAdmissionPending
-		for _, pod := range admitted {
-			if c.podIRSAInjectionError(&pod) != nil {
-				c.irsaAdmissionPending = true
-			}
-		}
-	}
-
 	if service, err = c.KubeClient.Services(c.Namespace).Get(context.TODO(), c.connectionPoolerName(role), metav1.GetOptions{}); err == nil {
 		c.ConnectionPooler[role].Service = service
 		desiredSvc := c.generateConnectionPoolerService(c.ConnectionPooler[role])

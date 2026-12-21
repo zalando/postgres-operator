@@ -779,10 +779,11 @@ func (c *Cluster) syncStatefulSet() error {
 			desiredPods = append(desiredPods, pod)
 		}
 	}
-	irsaPods, err := c.podsRequiringIRSARotation(desiredPods)
+	irsaPods, coolingDownIRSA, err := c.podsRequiringIRSARotation(desiredPods)
 	if err != nil {
 		return fmt.Errorf("could not reconcile admitted pod IRSA configuration: %w", err)
 	}
+	c.irsaAdmissionPending = len(irsaPods)+len(coolingDownIRSA) > 0
 	podByName := make(map[spec.NamespacedName]*v1.Pod, len(pods))
 	unhealthyAdmission := make(map[spec.NamespacedName]bool)
 	for index := range pods {

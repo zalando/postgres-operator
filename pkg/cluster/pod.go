@@ -181,25 +181,25 @@ func (c *Cluster) podIRSAInjectionError(pod *v1.Pod) error {
 	return podIRSAInjectionError(pod, c.OpConfig.IRSARoleARN, c.expectedIRSAAudience())
 }
 
-func (c *Cluster) podsRequiringIRSARotation(pods []v1.Pod) ([]v1.Pod, error) {
-	c.irsaAdmissionPending = false
-	stale := make([]v1.Pod, 0)
+func (c *Cluster) podsRequiringIRSARotation(pods []v1.Pod) (stale, coolingDown []v1.Pod, err error) {
+	stale = make([]v1.Pod, 0)
+	coolingDown = make([]v1.Pod, 0)
 	for _, pod := range pods {
 		admissionErr := c.podIRSAInjectionError(&pod)
 		if admissionErr != nil {
-			c.irsaAdmissionPending = true
 			failure, err := c.irsaFailureForPod(&pod)
 			if err != nil {
-				return nil, err
+			return nil, nil, err
 			}
 			if time.Now().Before(failure.RetryAfter) {
 				c.logger.Warnf("%v; deferring IRSA rotation until %s", admissionErr, failure.RetryAfter.Format(time.RFC3339))
+				coolingDown = append(coolingDown, pod)
 				continue
 			}
 			stale = append(stale, pod)
 		}
 	}
-	return stale, nil
+	return stale, coolingDown, nil
 }
 
 func (c *Cluster) verifyRecreatedPodIRSA(pod *v1.Pod, attempts int) error {

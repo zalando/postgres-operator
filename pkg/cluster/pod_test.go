@@ -852,10 +852,10 @@ func TestIRSADisabledIgnoresWebhookVariables(t *testing.T) {
 			c.Statefulset = &appsv1.StatefulSet{Spec: appsv1.StatefulSetSpec{Template: v1.PodTemplateSpec{Spec: v1.PodSpec{Containers: []v1.Container{{Name: constants.PostgresContainerName}}}}}}
 			c.irsaAdmissionFailures.Store(pod.UID, irsaAdmissionFailure{Attempts: irsaAdmissionMaxAttempts, RetryAfter: time.Now().Add(time.Hour)})
 			assert.NoError(t, c.podIRSAInjectionError(pod))
-			stale, err := c.podsRequiringIRSARotation([]v1.Pod{*pod})
+			stale, coolingDown, err := c.podsRequiringIRSARotation([]v1.Pod{*pod})
 			assert.NoError(t, err)
 			assert.Empty(t, stale)
-			assert.False(t, c.irsaAdmissionPending)
+			assert.Empty(t, coolingDown)
 			failure, err := c.irsaFailureForPod(pod)
 			assert.NoError(t, err)
 			assert.Zero(t, failure.Attempts)
@@ -898,9 +898,12 @@ func TestIRSAAdmissionRetryPolicy(t *testing.T) {
 				ready.Annotations = nil
 				pods = append(pods, *ready)
 			}
-			stale, err := c.podsRequiringIRSARotation(pods)
+			stale, coolingDown, err := c.podsRequiringIRSARotation(pods)
 			assert.NoError(t, err)
 			assert.Len(t, stale, tt.wantStale)
+			if tt.role != "" && tt.wantStale == 0 && tt.attempts > 0 && time.Now().Before(tt.retryAfter) {
+				assert.Len(t, coolingDown, 1)
+			}
 		})
 	}
 }
