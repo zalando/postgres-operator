@@ -114,9 +114,15 @@ spec:
                     format: int32
                     minimum: 1
                     type: integer
+                  connection_pooler_pod_security_context:
+                    type: object
+                    x-kubernetes-preserve-unknown-fields: true
                   connection_pooler_schema:
                     default: pooler
                     type: string
+                  connection_pooler_security_context:
+                    type: object
+                    x-kubernetes-preserve-unknown-fields: true
                   connection_pooler_user:
                     default: pooler
                     type: string
