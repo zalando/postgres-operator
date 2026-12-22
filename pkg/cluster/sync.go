@@ -100,7 +100,8 @@ func (c *Cluster) Sync(newSpec *acidv1.Postgresql) error {
 	}
 
 	if err = c.syncPodServiceAccount(); err != nil {
-		c.logger.Errorf("could not sync pod service account: %v", err)
+		err = fmt.Errorf("could not sync pod service account: %v", err)
+		return err
 	}
 
 	if err = c.syncStatefulSet(); err != nil {
@@ -125,10 +126,15 @@ func (c *Cluster) Sync(newSpec *acidv1.Postgresql) error {
 
 	// create a logical backup job unless we are running without pods or disable that feature explicitly
 	if c.Spec.EnableLogicalBackup && c.getNumberOfInstances(&c.Spec) > 0 {
-
 		c.logger.Debug("syncing logical backup job")
 		if err = c.syncLogicalBackupJob(); err != nil {
 			err = fmt.Errorf("could not sync the logical backup job: %v", err)
+			return err
+		}
+	} else if !c.Spec.EnableLogicalBackup {
+		c.logger.Debug("deleting disabled logical backup job")
+		if err = c.deleteLogicalBackupJob(); err != nil {
+			err = fmt.Errorf("could not delete the logical backup job: %v", err)
 			return err
 		}
 	}
@@ -551,6 +557,14 @@ func (c *Cluster) syncPodDisruptionBudgets(isUpdate bool) error {
 	return nil
 }
 
+func (c *Cluster) podIsWithinDesiredReplicas(pod *v1.Pod, desiredReplicas int32) bool {
+	ordinal, err := strconv.Atoi(strings.TrimPrefix(pod.Name, c.statefulSetName()+"-"))
+	if err != nil || ordinal < 0 {
+		return true
+	}
+	return int64(ordinal) < int64(desiredReplicas)
+}
+
 func (c *Cluster) syncStatefulSet() error {
 	var (
 		restartWait         uint32
@@ -604,6 +618,9 @@ func (c *Cluster) syncStatefulSet() error {
 		c.logger.Debug("syncing statefulsets")
 		// check if there are still pods with a rolling update annotation
 		for _, pod := range pods {
+			if !c.podIsWithinDesiredReplicas(&pod, *desiredSts.Spec.Replicas) {
+				continue
+			}
 			if rollingUpdateRequired := c.getRollingUpdateAnnotationFromPod(&pod); rollingUpdateRequired != "" {
 				c.logger.Debugf("found rolling update annotation %q on pod %q", rollingUpdateRequired, pod.Name)
 				podsToRecreate = append(podsToRecreate, pod)
@@ -668,6 +685,9 @@ func (c *Cluster) syncStatefulSet() error {
 					podsToRecreate = make([]v1.Pod, 0)
 					switchoverCandidates = make([]spec.NamespacedName, 0)
 					for _, pod := range pods {
+						if !c.podIsWithinDesiredReplicas(&pod, *desiredSts.Spec.Replicas) {
+							continue
+						}
 						if err = c.markRollingUpdateForPod(&pod, "pod changes"); err != nil {
 							return fmt.Errorf("updating rolling update annotation for pod %q failed: %v", pod.Name, err)
 						}
@@ -703,6 +723,9 @@ func (c *Cluster) syncStatefulSet() error {
 		// catching up on those pods is a rolling update, hence it waits for the maintenance window
 		if len(podsToRecreate) == 0 && !c.OpConfig.EnableLazySpiloUpgrade && c.isInMaintenanceWindow(c.Spec.MaintenanceWindows) {
 			for _, pod := range pods {
+				if !c.podIsWithinDesiredReplicas(&pod, *desiredSts.Spec.Replicas) {
+					continue
+				}
 				podImages := make(map[string]string)
 				for _, containers := range [][]v1.Container{pod.Spec.InitContainers, pod.Spec.Containers} {
 					for _, container := range containers {
@@ -987,15 +1010,11 @@ func (c *Cluster) checkAndSetGlobalPostgreSQLConfiguration(pod *v1.Pod, effectiv
 	}
 
 	slotsToSet := make(map[string]interface{})
-	// check if there is any slot deletion
-	for slotName, effectiveSlot := range c.replicationSlots {
-		if desiredSlot, exists := desiredPatroniConfig.Slots[slotName]; exists {
-			if reflect.DeepEqual(effectiveSlot, desiredSlot) {
-				continue
-			}
+	// Keep tracking removed slots until Patroni accepts the deletion.
+	for slotName := range c.replicationSlots {
+		if _, desired := desiredPatroniConfig.Slots[slotName]; !desired {
+			slotsToSet[slotName] = nil
 		}
-		slotsToSet[slotName] = nil
-		delete(c.replicationSlots, slotName)
 	}
 	// check if specified slots exist in config and if they differ
 	for slotName, desiredSlot := range desiredPatroniConfig.Slots {
@@ -1061,6 +1080,11 @@ func (c *Cluster) checkAndSetGlobalPostgreSQLConfiguration(pod *v1.Pod, effectiv
 		podName, configToSetJson)
 	if err = c.patroni.SetConfig(pod, configToSet); err != nil {
 		return configPatched, requiresMasterRestart, fmt.Errorf("could not patch postgres parameters within pod %s: %v", podName, err)
+	}
+	for slotName, slot := range slotsToSet {
+		if slot == nil {
+			delete(c.replicationSlots, slotName)
+		}
 	}
 	configPatched = true
 

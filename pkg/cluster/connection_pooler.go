@@ -102,6 +102,41 @@ func (c *Cluster) connectionPoolerLookupConfig(spec *acidv1.PostgresSpec) (strin
 		util.Coalesce(specUser, c.OpConfig.ConnectionPooler.User)
 }
 
+// effectiveConnectionPoolerSpec returns the pooler configuration that applies to
+// role. For the replica pooler, values set in replicaConnectionPooler win, and
+// anything left unset there falls back to connectionPooler - so a manifest that
+// does not use replicaConnectionPooler keeps the behaviour it has today. The
+// result is never nil, which removes the nil check each caller used to repeat.
+func effectiveConnectionPoolerSpec(spec *acidv1.PostgresSpec, role PostgresRole) *acidv1.ConnectionPooler {
+	effective := &acidv1.ConnectionPooler{}
+	if spec.ConnectionPooler != nil {
+		*effective = *spec.ConnectionPooler
+	}
+
+	if role != Replica || spec.ReplicaConnectionPooler == nil {
+		return effective
+	}
+
+	override := spec.ReplicaConnectionPooler
+	if override.NumberOfInstances != nil {
+		effective.NumberOfInstances = override.NumberOfInstances
+	}
+	if override.Mode != "" {
+		effective.Mode = override.Mode
+	}
+	if override.DockerImage != "" {
+		effective.DockerImage = override.DockerImage
+	}
+	if override.MaxDBConnections != nil {
+		effective.MaxDBConnections = override.MaxDBConnections
+	}
+	if override.Resources != nil {
+		effective.Resources = override.Resources
+	}
+
+	return effective
+}
+
 func (c *Cluster) poolerUser(spec *acidv1.PostgresSpec) string {
 	connectionPoolerSpec := spec.ConnectionPooler
 	if connectionPoolerSpec == nil {
@@ -234,12 +269,9 @@ func (c *Cluster) generateConnectionPoolerAuthSecret(connectionPooler *Connectio
 //
 // RESERVE_SIZE is how many additional connections to allow for a pooler.
 
-func (c *Cluster) getConnectionPoolerEnvVars() []v1.EnvVar {
+func (c *Cluster) getConnectionPoolerEnvVars(role PostgresRole) []v1.EnvVar {
 	spec := &c.Spec
-	connectionPoolerSpec := spec.ConnectionPooler
-	if connectionPoolerSpec == nil {
-		connectionPoolerSpec = &acidv1.ConnectionPooler{}
-	}
+	connectionPoolerSpec := effectiveConnectionPoolerSpec(spec, role)
 	effectiveMode := util.Coalesce(
 		connectionPoolerSpec.Mode,
 		c.OpConfig.ConnectionPooler.Mode)
@@ -307,10 +339,7 @@ func (c *Cluster) getConnectionPoolerEnvVars() []v1.EnvVar {
 func (c *Cluster) generateConnectionPoolerPodTemplate(role PostgresRole) (
 	*v1.PodTemplateSpec, error) {
 	spec := &c.Spec
-	connectionPoolerSpec := spec.ConnectionPooler
-	if connectionPoolerSpec == nil {
-		connectionPoolerSpec = &acidv1.ConnectionPooler{}
-	}
+	connectionPoolerSpec := effectiveConnectionPoolerSpec(spec, role)
 	gracePeriod := int64(util.CoalesceDuration(c.OpConfig.PodTerminateGracePeriod, "5m").Seconds())
 	resources, err := c.generateResourceRequirements(
 		connectionPoolerSpec.Resources,
@@ -370,7 +399,7 @@ func (c *Cluster) generateConnectionPoolerPodTemplate(role PostgresRole) (
 			},
 		},
 	}
-	envVars = append(envVars, c.getConnectionPoolerEnvVars()...)
+	envVars = append(envVars, c.getConnectionPoolerEnvVars(role)...)
 
 	infraRolesList := make([]string, 0)
 	for infraRoleName := range c.InfrastructureRoles {
@@ -493,21 +522,26 @@ func (c *Cluster) generateConnectionPoolerPodTemplate(role PostgresRole) (
 		},
 	}
 
-	nodeAffinity := c.nodeAffinity(c.OpConfig.NodeReadinessLabel, spec.NodeAffinity)
+	podTemplate.Spec.Affinity = c.connectionPoolerAffinity(role)
+
+	return podTemplate, nil
+}
+
+// connectionPoolerAffinity returns the affinity the pooler pods of the given
+// role are expected to have, based on the current operator configuration.
+func (c *Cluster) connectionPoolerAffinity(role PostgresRole) *v1.Affinity {
+	nodeAffinity := c.nodeAffinity(c.OpConfig.NodeReadinessLabel, c.Spec.NodeAffinity)
 	if c.OpConfig.EnablePodAntiAffinity {
 		labelsSet := labels.Set(c.connectionPoolerLabels(role, false).MatchLabels)
-		podTemplate.Spec.Affinity = podAffinity(
+		return podAffinity(
 			labelsSet,
 			c.OpConfig.PodAntiAffinityTopologyKey,
 			nodeAffinity,
 			c.OpConfig.PodAntiAffinityPreferredDuringScheduling,
 			true,
 		)
-	} else if nodeAffinity != nil {
-		podTemplate.Spec.Affinity = nodeAffinity
 	}
-
-	return podTemplate, nil
+	return nodeAffinity
 }
 
 func (c *Cluster) generateConnectionPoolerDeployment(connectionPooler *ConnectionPoolerObjects) (
@@ -520,10 +554,7 @@ func (c *Cluster) generateConnectionPoolerDeployment(connectionPooler *Connectio
 	// default values, initialize it to an empty structure. It could be done
 	// anywhere, but here is the earliest common entry point between sync and
 	// create code, so init here.
-	connectionPoolerSpec := spec.ConnectionPooler
-	if connectionPoolerSpec == nil {
-		connectionPoolerSpec = &acidv1.ConnectionPooler{}
-	}
+	connectionPoolerSpec := effectiveConnectionPoolerSpec(spec, connectionPooler.Role)
 	podTemplate, err := c.generateConnectionPoolerPodTemplate(connectionPooler.Role)
 
 	numberOfInstances := connectionPoolerSpec.NumberOfInstances
@@ -881,7 +912,7 @@ func needSyncConnectionPoolerSpecs(oldSpec, newSpec *acidv1.ConnectionPooler, lo
 
 // Check if we need to synchronize connection pooler deployment due to new
 // defaults, that are different from what we see in the DeploymentSpec
-func (c *Cluster) needSyncConnectionPoolerDefaults(Config *Config, spec *acidv1.ConnectionPooler, deployment *appsv1.Deployment) (sync bool, reasons []string) {
+func (c *Cluster) needSyncConnectionPoolerDefaults(Config *Config, spec *acidv1.ConnectionPooler, deployment *appsv1.Deployment, role PostgresRole) (sync bool, reasons []string) {
 
 	reasons = []string{}
 	sync = false
@@ -929,6 +960,13 @@ func (c *Cluster) needSyncConnectionPoolerDefaults(Config *Config, spec *acidv1.
 
 	if err != nil {
 		return false, reasons
+	}
+
+	// affinity depends on operator configuration (e.g. enable_pod_antiaffinity)
+	// and not on the manifest, so a config change must be detected here
+	if !reflect.DeepEqual(podTemplate.Spec.Affinity, c.connectionPoolerAffinity(role)) {
+		sync = true
+		reasons = append(reasons, "pooler pod affinity is different from the expected one")
 	}
 
 	authTypeFound := false
@@ -1183,21 +1221,15 @@ func (c *Cluster) syncConnectionPoolerWorker(oldSpec, newSpec *acidv1.Postgresql
 		var oldConnectionPooler *acidv1.ConnectionPooler
 
 		if oldSpec != nil {
-			oldConnectionPooler = oldSpec.Spec.ConnectionPooler
+			oldConnectionPooler = effectiveConnectionPoolerSpec(&oldSpec.Spec, role)
 		}
 
-		newConnectionPooler := newSpec.Spec.ConnectionPooler
+		newConnectionPooler := effectiveConnectionPoolerSpec(&newSpec.Spec, role)
 		// sync implementation below assumes that both old and new specs are
-		// not nil, but it can happen. To avoid any confusion like updating a
-		// deployment because the specification changed from nil to an empty
-		// struct (that was initialized somewhere before) replace any nil with
-		// an empty spec.
+		// not nil. effectiveConnectionPoolerSpec never returns nil, but
+		// oldConnectionPooler is still nil when there is no old spec at all.
 		if oldConnectionPooler == nil {
 			oldConnectionPooler = &acidv1.ConnectionPooler{}
-		}
-
-		if newConnectionPooler == nil {
-			newConnectionPooler = &acidv1.ConnectionPooler{}
 		}
 
 		var specSync, updateDeployment bool
@@ -1238,7 +1270,7 @@ func (c *Cluster) syncConnectionPoolerWorker(oldSpec, newSpec *acidv1.Postgresql
 			deployment.Spec.Template.Annotations = newPodAnnotations
 		}
 
-		defaultsSync, defaultsReason := c.needSyncConnectionPoolerDefaults(&c.Config, newConnectionPooler, deployment)
+		defaultsSync, defaultsReason := c.needSyncConnectionPoolerDefaults(&c.Config, newConnectionPooler, deployment, role)
 		syncReason = append(syncReason, defaultsReason...)
 
 		if specSync || defaultsSync || updateDeployment {

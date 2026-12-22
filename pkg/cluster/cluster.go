@@ -58,6 +58,7 @@ type Config struct {
 	InfrastructureRoles          map[string]spec.PgUser // inherited from the controller
 	PodServiceAccount            *v1.ServiceAccount
 	PodServiceAccountRoleBinding *rbacv1.RoleBinding
+	PodInformer                  cache.SharedIndexInformer
 }
 
 type kubeResources struct {
@@ -86,7 +87,7 @@ type Cluster struct {
 	pgUsers          map[string]spec.PgUser
 	pgUsersCache     map[string]spec.PgUser
 	systemUsers      map[string]spec.PgUser
-	podSubscribers   map[spec.NamespacedName]chan PodEvent
+	podSubscribers   map[spec.NamespacedName]map[*podSubscription]struct{}
 	podSubscribersMu sync.RWMutex
 	pgDb             *sql.DB
 	mu               sync.Mutex
@@ -144,7 +145,7 @@ func New(cfg Config, kubeClient k8sutil.KubernetesClient, pgSpec acidv1.Postgres
 		Postgresql:     pgSpec,
 		pgUsers:        make(map[string]spec.PgUser),
 		systemUsers:    make(map[string]spec.PgUser),
-		podSubscribers: make(map[spec.NamespacedName]chan PodEvent),
+		podSubscribers: make(map[spec.NamespacedName]map[*podSubscription]struct{}),
 		kubeResources: kubeResources{
 			Secrets:           make(map[types.UID]*v1.Secret),
 			Services:          make(map[PostgresRole]*v1.Service),
@@ -364,6 +365,9 @@ func (c *Cluster) Create() (err error) {
 
 	if c.Statefulset != nil {
 		return fmt.Errorf("statefulset already exists in the cluster")
+	}
+	if err = c.syncPodServiceAccount(); err != nil {
+		return fmt.Errorf("could not sync pod service account: %v", err)
 	}
 	ss, err = c.createStatefulSet()
 	if err != nil {
@@ -1131,8 +1135,8 @@ func (c *Cluster) Update(oldSpec, newSpec *acidv1.Postgresql) error {
 
 	// Pod service account (IRSA annotation sync)
 	if err := c.syncPodServiceAccount(); err != nil {
-		c.logger.Errorf("could not sync pod service account: %v", err)
 		updateFailed = true
+		return fmt.Errorf("could not sync pod service account: %v", err)
 	}
 
 	// Statefulset
@@ -1370,19 +1374,14 @@ func (c *Cluster) processPodEvent(obj interface{}, isInInitialList bool) error {
 		return fmt.Errorf("could not cast to PodEvent")
 	}
 
-	// can only take lock when (un)registerPodSubscriber is finshed
 	c.podSubscribersMu.RLock()
-	subscriber, ok := c.podSubscribers[spec.NamespacedName(event.PodName)]
-	if ok {
+	for subscriber := range c.podSubscribers[spec.NamespacedName(event.PodName)] {
 		select {
-		case subscriber <- event:
+		// wake up signal
+		case subscriber.notify <- struct{}{}:
 		default:
-			// ending up here when there is no receiver on the channel (i.e. waitForPodLabel finished)
-			// avoids blocking channel: https://gobyexample.com/non-blocking-channel-operations
 		}
 	}
-	// hold lock for the time of processing the event to avoid race condition
-	// with unregisterPodSubscriber closing the channel (see #1876)
 	c.podSubscribersMu.RUnlock()
 
 	return nil
@@ -1887,8 +1886,8 @@ func (c *Cluster) Switchover(curMaster *v1.Pod, candidate spec.NamespacedName, s
 	var err error
 
 	stopCh := make(chan struct{})
-	ch := c.registerPodSubscriber(candidate)
-	defer c.unregisterPodSubscriber(candidate)
+	subscriber := c.registerPodSubscriber(candidate)
+	defer c.unregisterPodSubscriber(subscriber)
 	defer close(stopCh)
 
 	var scheduled_at string
@@ -1907,7 +1906,8 @@ func (c *Cluster) Switchover(curMaster *v1.Pod, candidate spec.NamespacedName, s
 		}
 		c.logger.Debugf("successfully switched over from %q to %q", curMaster.Name, candidate)
 		c.eventRecorder.Eventf(c.GetReference(), v1.EventTypeNormal, "Switchover", "Successfully switched over from %q to %q", curMaster.Name, candidate)
-		_, err = c.waitForPodLabel(ch, stopCh, nil)
+		role := Master
+		_, err = c.waitForPodLabel(subscriber, stopCh, &role, "")
 		if err != nil {
 			err = fmt.Errorf("could not get master pod label: %v", err)
 		}

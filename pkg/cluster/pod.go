@@ -13,6 +13,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
@@ -131,42 +132,57 @@ func (c *Cluster) deletePods() error {
 
 func (c *Cluster) deletePod(podName spec.NamespacedName) error {
 	c.setProcessName("deleting pod %q", podName)
-	ch := c.registerPodSubscriber(podName)
-	defer c.unregisterPodSubscriber(podName)
+	subscriber := c.registerPodSubscriber(podName)
+	defer c.unregisterPodSubscriber(subscriber)
 
-	if err := c.KubeClient.Pods(podName.Namespace).Delete(context.TODO(), podName.Name, c.deleteOptions); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), c.OpConfig.PodDeletionWaitTimeout.Duration)
+	defer cancel()
+	pods := c.KubeClient.Pods(podName.Namespace)
+	pod, err := pods.Get(ctx, podName.Name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
 		return err
 	}
+	options := c.deleteOptions
+	options.Preconditions = &metav1.Preconditions{UID: &pod.UID}
+	if pod.DeletionTimestamp == nil {
+		if err := pods.Delete(ctx, podName.Name, options); err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+	}
 
-	return c.waitForPodDeletion(ch)
+	return c.waitForPodDeletion(ctx, subscriber, pod.UID)
 }
 
-func (c *Cluster) unregisterPodSubscriber(podName spec.NamespacedName) {
-	c.logger.Debugf("unsubscribing from pod %q events", podName)
+type podSubscription struct {
+	name   spec.NamespacedName
+	notify chan struct{}
+}
+
+func (c *Cluster) unregisterPodSubscriber(subscriber *podSubscription) {
 	c.podSubscribersMu.Lock()
 	defer c.podSubscribersMu.Unlock()
 
-	ch, ok := c.podSubscribers[podName]
-	if !ok {
-		panic("subscriber for pod '" + podName.String() + "' is not found")
+	delete(c.podSubscribers[subscriber.name], subscriber)
+	if len(c.podSubscribers[subscriber.name]) == 0 {
+		delete(c.podSubscribers, subscriber.name)
 	}
-
-	delete(c.podSubscribers, podName)
-	close(ch)
 }
 
-func (c *Cluster) registerPodSubscriber(podName spec.NamespacedName) chan PodEvent {
+func (c *Cluster) registerPodSubscriber(podName spec.NamespacedName) *podSubscription {
 	c.logger.Debugf("subscribing to pod %q", podName)
 	c.podSubscribersMu.Lock()
 	defer c.podSubscribersMu.Unlock()
 
-	ch := make(chan PodEvent)
-	if _, ok := c.podSubscribers[podName]; ok {
-		panic("pod '" + podName.String() + "' is already subscribed")
+	subscriber := &podSubscription{name: podName, notify: make(chan struct{}, 1)}
+	if c.podSubscribers[podName] == nil {
+		c.podSubscribers[podName] = make(map[*podSubscription]struct{})
 	}
-	c.podSubscribers[podName] = ch
+	c.podSubscribers[podName][subscriber] = struct{}{}
 
-	return ch
+	return subscriber
 }
 
 func (c *Cluster) movePodFromEndOfLifeNode(pod *v1.Pod) (*v1.Pod, error) {
@@ -416,29 +432,41 @@ func (c *Cluster) allPodsRunning(pods []v1.Pod) bool {
 
 func (c *Cluster) recreatePod(podName spec.NamespacedName) (*v1.Pod, error) {
 	stopCh := make(chan struct{})
-	ch := c.registerPodSubscriber(podName)
-	defer c.unregisterPodSubscriber(podName)
+	subscriber := c.registerPodSubscriber(podName)
+	defer c.unregisterPodSubscriber(subscriber)
 	defer close(stopCh)
 
-	err := retryutil.Retry(1*time.Second, 5*time.Second,
-		func() (bool, error) {
-			err2 := c.KubeClient.Pods(podName.Namespace).Delete(
-				context.TODO(),
-				podName.Name,
-				c.deleteOptions)
-			if err2 != nil {
-				return false, err2
+	ctx, cancel := context.WithTimeout(context.Background(), c.OpConfig.PodDeletionWaitTimeout.Duration)
+	defer cancel()
+	pods := c.KubeClient.Pods(podName.Namespace)
+	oldPod, err := pods.Get(ctx, podName.Name, metav1.GetOptions{})
+	if err != nil && !apierrors.IsNotFound(err) {
+		return nil, fmt.Errorf("could not get pod before recreation: %w", err)
+	}
+	var oldUID types.UID
+	if err == nil {
+		oldUID = oldPod.UID
+		deleteOptions := c.deleteOptions
+		deleteOptions.Preconditions = &metav1.Preconditions{UID: &oldUID}
+		if oldPod.DeletionTimestamp == nil {
+			err = pods.Delete(ctx, podName.Name, deleteOptions)
+			if err != nil && !apierrors.IsNotFound(err) {
+				return nil, fmt.Errorf("could not delete pod: %w", err)
 			}
-			return true, nil
-		})
-	if err != nil {
-		return nil, fmt.Errorf("could not delete pod: %v", err)
+		}
+		if err := c.waitForPodDeletion(ctx, subscriber, oldUID); err != nil {
+			return nil, err
+		}
+	} else if c.PodInformer != nil {
+		cachedPod, exists, err := c.PodInformer.GetStore().GetByKey(podName.String())
+		if err != nil {
+			return nil, fmt.Errorf("could not get cached pod before recreation: %w", err)
+		}
+		if exists {
+			oldUID = cachedPod.(*v1.Pod).UID
+		}
 	}
-
-	if err := c.waitForPodDeletion(ch); err != nil {
-		return nil, err
-	}
-	pod, err := c.waitForPodLabel(ch, stopCh, nil)
+	pod, err := c.waitForPodLabel(subscriber, stopCh, nil, oldUID)
 	if err != nil {
 		return nil, err
 	}
