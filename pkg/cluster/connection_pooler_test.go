@@ -873,69 +873,110 @@ func TestConnectionPoolerSync(t *testing.T) {
 	}
 }
 
-func TestConnectionPoolerPodAntiAffinity(t *testing.T) {
+func TestConnectionPoolerLookupReinstallOnSchemaOrUserChange(t *testing.T) {
 	tests := []struct {
-		subTest          string
-		clusterPreferred bool
-		poolerPreferred  *bool
-		wantPreferred    bool
+		subTest string
+		update  func(*acidv1.ConnectionPooler)
 	}{
 		{
-			subTest:          "follows the cluster setting when unset",
-			clusterPreferred: true,
-			wantPreferred:    true,
+			subTest: "schema changes",
+			update: func(pooler *acidv1.ConnectionPooler) {
+				pooler.Schema = "new_pooler_schema"
+			},
 		},
 		{
-			subTest:          "required for the cluster when unset",
-			clusterPreferred: false,
-			wantPreferred:    false,
-		},
-		{
-			subTest:          "preferred for the pooler only",
-			clusterPreferred: false,
-			poolerPreferred:  boolToPointer(true),
-			wantPreferred:    true,
-		},
-		{
-			subTest:          "required for the pooler only",
-			clusterPreferred: true,
-			poolerPreferred:  boolToPointer(false),
-			wantPreferred:    false,
+			subTest: "user changes",
+			update: func(pooler *acidv1.ConnectionPooler) {
+				pooler.User = "new_pooler_user"
+			},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.subTest, func(t *testing.T) {
+			clientSet := fake.NewSimpleClientset()
+			acidClientSet := fakeacidv1.NewSimpleClientset()
+			namespace := "default"
+
+			client := k8sutil.KubernetesClient{
+				StatefulSetsGetter: clientSet.AppsV1(),
+				ServicesGetter:     clientSet.CoreV1(),
+				PodsGetter:         clientSet.CoreV1(),
+				DeploymentsGetter:  clientSet.AppsV1(),
+				PostgresqlsGetter:  acidClientSet.AcidV1(),
+				SecretsGetter:      clientSet.CoreV1(),
+			}
+
+			pg := acidv1.Postgresql{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "acid-fake-cluster",
+					Namespace: namespace,
+				},
+				Spec: acidv1.PostgresSpec{
+					EnableConnectionPooler: boolToPointer(true),
+					ConnectionPooler: &acidv1.ConnectionPooler{
+						Schema: "pooler_schema",
+						User:   "pooler_user",
+					},
+					Volume: acidv1.Volume{
+						Size: "1Gi",
+					},
+				},
+			}
+
 			cluster := New(
 				Config{
 					OpConfig: config.Config{
-						ProtectedRoles: []string{"admin"},
-						Auth: config.Auth{
-							SuperUsername:       superUserName,
-							ReplicationUsername: replicationUserName,
-						},
-						EnablePodAntiAffinity:                    true,
-						PodAntiAffinityTopologyKey:               "topology.kubernetes.io/zone",
-						PodAntiAffinityPreferredDuringScheduling: tt.clusterPreferred,
 						ConnectionPooler: config.ConnectionPooler{
-							MaxDBConnections:                         k8sutil.Int32ToPointer(60),
-							PodAntiAffinityPreferredDuringScheduling: tt.poolerPreferred,
+							ConnectionPoolerDefaultCPURequest:    "100m",
+							ConnectionPoolerDefaultCPULimit:      "100m",
+							ConnectionPoolerDefaultMemoryRequest: "100Mi",
+							ConnectionPoolerDefaultMemoryLimit:   "100Mi",
+							NumberOfInstances:                    k8sutil.Int32ToPointer(1),
+						},
+						PodManagementPolicy: "ordered_ready",
+						Resources: config.Resources{
+							ClusterLabels:        map[string]string{"application": "spilo"},
+							ClusterNameLabel:     "cluster-name",
+							DefaultCPURequest:    "300m",
+							DefaultCPULimit:      "300m",
+							DefaultMemoryRequest: "300Mi",
+							DefaultMemoryLimit:   "300Mi",
+							PodRoleLabel:         "spilo-role",
 						},
 					},
-				}, k8sutil.KubernetesClient{}, acidv1.Postgresql{}, logger, eventRecorder)
-			cluster.Spec = acidv1.PostgresSpec{
-				ConnectionPooler: &acidv1.ConnectionPooler{},
+				}, client, pg, logger, eventRecorder)
+
+			cluster.Name = "acid-fake-cluster"
+			cluster.Namespace = namespace
+
+			_, err := cluster.createService(Master)
+			assert.NoError(t, err)
+			_, err = cluster.createStatefulSet()
+			assert.NoError(t, err)
+
+			lookupCalls := make([][2]string, 0)
+			installLookupFunction := func(schema string, user string) error {
+				lookupCalls = append(lookupCalls, [2]string{schema, user})
+				return nil
 			}
 
-			podTemplate, err := cluster.generateConnectionPoolerPodTemplate(Master)
+			_, err = cluster.createConnectionPooler(installLookupFunction)
 			assert.NoError(t, err)
-			antiAffinity := podTemplate.Spec.Affinity.PodAntiAffinity
-			if tt.wantPreferred {
-				assert.NotEmpty(t, antiAffinity.PreferredDuringSchedulingIgnoredDuringExecution)
-				assert.Empty(t, antiAffinity.RequiredDuringSchedulingIgnoredDuringExecution)
-			} else {
-				assert.Empty(t, antiAffinity.PreferredDuringSchedulingIgnoredDuringExecution)
-				assert.NotEmpty(t, antiAffinity.RequiredDuringSchedulingIgnoredDuringExecution)
+			assert.Equal(t, [][2]string{{"pooler_schema", "pooler_user"}}, lookupCalls)
+
+			oldSpec := pg.DeepCopy()
+			newSpec := pg.DeepCopy()
+			tt.update(newSpec.Spec.ConnectionPooler)
+			cluster.Spec = newSpec.Spec
+			cluster.Postgresql.Spec = newSpec.Spec
+
+			_, err = cluster.syncConnectionPooler(oldSpec, newSpec, installLookupFunction)
+			assert.NoError(t, err)
+			assert.Len(t, lookupCalls, 2)
+			if len(lookupCalls) == 2 {
+				assert.Equal(t, newSpec.Spec.ConnectionPooler.Schema, lookupCalls[1][0])
+				assert.Equal(t, newSpec.Spec.ConnectionPooler.User, lookupCalls[1][1])
 			}
 		})
 	}
@@ -1695,5 +1736,73 @@ func TestNodeAffinityOrderAndPoolerSync(t *testing.T) {
 		sync, reasons := cl.needSyncConnectionPoolerDefaults(
 			&cl.Config, &acidv1.ConnectionPooler{}, deployment, role)
 		assert.False(t, sync, "role %s: unexpected sync: %v", role, reasons)
+	}
+}
+
+func TestConnectionPoolerPodAntiAffinity(t *testing.T) {
+	tests := []struct {
+		subTest          string
+		clusterPreferred bool
+		poolerPreferred  *bool
+		wantPreferred    bool
+	}{
+		{
+			subTest:          "follows the cluster setting when unset",
+			clusterPreferred: true,
+			wantPreferred:    true,
+		},
+		{
+			subTest:          "required for the cluster when unset",
+			clusterPreferred: false,
+			wantPreferred:    false,
+		},
+		{
+			subTest:          "preferred for the pooler only",
+			clusterPreferred: false,
+			poolerPreferred:  boolToPointer(true),
+			wantPreferred:    true,
+		},
+		{
+			subTest:          "required for the pooler only",
+			clusterPreferred: true,
+			poolerPreferred:  boolToPointer(false),
+			wantPreferred:    false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.subTest, func(t *testing.T) {
+			cluster := New(
+				Config{
+					OpConfig: config.Config{
+						ProtectedRoles: []string{"admin"},
+						Auth: config.Auth{
+							SuperUsername:       superUserName,
+							ReplicationUsername: replicationUserName,
+						},
+						EnablePodAntiAffinity:                    true,
+						PodAntiAffinityTopologyKey:               "topology.kubernetes.io/zone",
+						PodAntiAffinityPreferredDuringScheduling: tt.clusterPreferred,
+						ConnectionPooler: config.ConnectionPooler{
+							MaxDBConnections:                         k8sutil.Int32ToPointer(60),
+							PodAntiAffinityPreferredDuringScheduling: tt.poolerPreferred,
+						},
+					},
+				}, k8sutil.KubernetesClient{}, acidv1.Postgresql{}, logger, eventRecorder)
+			cluster.Spec = acidv1.PostgresSpec{
+				ConnectionPooler: &acidv1.ConnectionPooler{},
+			}
+
+			podTemplate, err := cluster.generateConnectionPoolerPodTemplate(Master)
+			assert.NoError(t, err)
+			antiAffinity := podTemplate.Spec.Affinity.PodAntiAffinity
+			if tt.wantPreferred {
+				assert.NotEmpty(t, antiAffinity.PreferredDuringSchedulingIgnoredDuringExecution)
+				assert.Empty(t, antiAffinity.RequiredDuringSchedulingIgnoredDuringExecution)
+			} else {
+				assert.Empty(t, antiAffinity.PreferredDuringSchedulingIgnoredDuringExecution)
+				assert.NotEmpty(t, antiAffinity.RequiredDuringSchedulingIgnoredDuringExecution)
+			}
+		})
 	}
 }
