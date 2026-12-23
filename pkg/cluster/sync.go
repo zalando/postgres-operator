@@ -108,6 +108,16 @@ func (c *Cluster) Sync(newSpec *acidv1.Postgresql) error {
 		return err
 	}
 
+	// Pods read the password of the replication user from the secret when they start. If it is rotated in-place, the
+	// database has to know it before pods are recreated. Otherwise, replicas cannot stream and the switchover is skipped.
+	if slices.Contains(c.Spec.UsersWithInPlaceSecretRotation, c.OpConfig.ReplicationUsername) &&
+		!(c.databaseAccessDisabled() || c.getNumberOfInstances(&newSpec.Spec) <= 0 || c.Spec.StandbyCluster != nil) {
+		c.logger.Debug("syncing roles before pods are recreated")
+		if err = c.syncRoles(); err != nil {
+			c.logger.Errorf("could not sync roles: %v", err)
+		}
+	}
+
 	if err = c.syncStatefulSet(); err != nil {
 		if !k8sutil.ResourceAlreadyExists(err) {
 			err = fmt.Errorf("could not sync statefulsets: %v", err)
