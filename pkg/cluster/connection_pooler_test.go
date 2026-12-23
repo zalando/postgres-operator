@@ -2,9 +2,11 @@ package cluster
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	acidv1 "github.com/zalando/postgres-operator/v2/pkg/apis/acid.zalan.do/v1"
@@ -17,7 +19,10 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/record"
 )
 
 func newFakeK8sPoolerTestClient() (k8sutil.KubernetesClient, *fake.Clientset) {
@@ -265,6 +270,157 @@ func TestNeedConnectionPooler(t *testing.T) {
 	if !needReplicaConnectionPooler(&cluster.Spec) {
 		t.Errorf("%s: Replica Connection pooler is not enabled with flag and full",
 			testName)
+	}
+}
+
+func TestConnectionPoolerAdmittedIRSA(t *testing.T) {
+	for _, tt := range []struct {
+		name           string
+		role           string
+		oldRole        string
+		newRole        string
+		wantRotations  int
+		wantError      bool
+		twoReplicas    bool
+		waitForReady   bool
+		neverReady     bool
+		cooldownMarked bool
+		missingReplica bool
+		replicaPooler  bool
+	}{
+		{name: "role change", role: "configured", oldRole: "old", newRole: "configured", wantRotations: 1},
+		{name: "matching role", role: "configured", oldRole: "configured"},
+		{name: "missing replacement injection", role: "configured", oldRole: "old", wantRotations: 1, wantError: true},
+		{name: "disabled pooler preserves injected role", oldRole: "old"},
+		{name: "two replicas wait for readiness", role: "configured", oldRole: "old", newRole: "configured", twoReplicas: true, waitForReady: true, wantRotations: 2},
+		{name: "unready replacement prevents deleting next replica", role: "configured", oldRole: "old", newRole: "configured", twoReplicas: true, neverReady: true, wantRotations: 1, wantError: true},
+		{name: "marked replicas respect IRSA cooldown", role: "configured", oldRole: "old", twoReplicas: true, cooldownMarked: true},
+		{name: "disabled marked replicas follow normal guarded rotation", oldRole: "old", twoReplicas: true, cooldownMarked: true, wantRotations: 2},
+		{name: "last ready pod of desired two replicas is preserved", role: "configured", oldRole: "old", twoReplicas: true, missingReplica: true, wantError: true},
+		{name: "replica pooler override waits for readiness", role: "configured", oldRole: "old", newRole: "configured", twoReplicas: true, waitForReady: true, replicaPooler: true, wantRotations: 2},
+		{name: "replica pooler override preserves last ready pod", role: "configured", oldRole: "old", twoReplicas: true, missingReplica: true, replicaPooler: true, wantError: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			client, clientSet := newFakeK8sPoolerTestClient()
+			client.ServiceAccountsGetter = clientSet.CoreV1()
+			assert.NoError(t, clientSet.Tracker().Add(&v1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "shared", Namespace: "default", Annotations: map[string]string{
+				constants.IRSAAnnotation: tt.oldRole,
+			}}}))
+			c := New(Config{OpConfig: config.Config{
+				PodManagementPolicy: "ordered_ready", PodServiceAccountName: "shared", IRSARoleARN: tt.role,
+				ConnectionPooler: config.ConnectionPooler{
+					Image: "pooler-image", NumberOfInstances: k8sutil.Int32ToPointer(1),
+					ConnectionPoolerDefaultCPURequest: "100m", ConnectionPoolerDefaultCPULimit: "100m",
+					ConnectionPoolerDefaultMemoryRequest: "100Mi", ConnectionPoolerDefaultMemoryLimit: "100Mi",
+				},
+				Resources: config.Resources{
+					ClusterLabels: map[string]string{"application": "spilo"}, ClusterNameLabel: "cluster-name", PodRoleLabel: "spilo-role",
+					DefaultCPURequest: "300m", DefaultCPULimit: "300m", DefaultMemoryRequest: "300Mi", DefaultMemoryLimit: "300Mi",
+					PodDeletionWaitTimeout: &metav1.Duration{Duration: time.Second}, PodLabelWaitTimeout: &metav1.Duration{Duration: time.Second},
+				},
+			}}, client, acidv1.Postgresql{ObjectMeta: metav1.ObjectMeta{Name: "acid-pooler", Namespace: "default"},
+				Spec: acidv1.PostgresSpec{Volume: acidv1.Volume{Size: "1Gi"}}}, logger, record.NewFakeRecorder(20))
+			poolerRole := Master
+			if tt.replicaPooler {
+				poolerRole = Replica
+			}
+			c.ConnectionPooler = map[PostgresRole]*ConnectionPoolerObjects{poolerRole: {
+				Name: c.connectionPoolerName(poolerRole), Namespace: "default", Role: poolerRole,
+			}}
+			if tt.twoReplicas {
+				if tt.replicaPooler {
+					c.Spec.ReplicaConnectionPooler = &acidv1.ReplicaConnectionPooler{NumberOfInstances: k8sutil.Int32ToPointer(2)}
+				} else {
+					c.OpConfig.ConnectionPooler.NumberOfInstances = k8sutil.Int32ToPointer(2)
+				}
+			}
+			if tt.waitForReady {
+				c.OpConfig.PodLabelWaitTimeout = &metav1.Duration{Duration: 3 * time.Second}
+			}
+			deployment, err := c.generateConnectionPoolerDeployment(c.ConnectionPooler[poolerRole])
+			assert.NoError(t, err)
+			assert.NoError(t, clientSet.Tracker().Add(deployment))
+			oldPod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pooler-0", Namespace: "default", UID: "old-uid", Labels: deployment.Spec.Template.Labels}, Spec: *deployment.Spec.Template.Spec.DeepCopy()}
+			setTestPodIRSA(oldPod, tt.oldRole)
+			oldPod.Status = v1.PodStatus{Phase: v1.PodRunning, Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}}}
+			if tt.cooldownMarked {
+				value, err := json.Marshal(irsaAdmissionFailure{Attempts: 1, RetryAfter: time.Now().Add(time.Hour)})
+				assert.NoError(t, err)
+				oldPod.Annotations = map[string]string{rollingUpdatePodAnnotationKey: "true", irsaAdmissionFailureAnnotation: string(value)}
+			}
+			assert.NoError(t, clientSet.Tracker().Add(oldPod))
+			if tt.twoReplicas && !tt.missingReplica {
+				second := oldPod.DeepCopy()
+				second.Name = "second-pooler"
+				second.UID = "second-old-uid"
+				assert.NoError(t, clientSet.Tracker().Add(second))
+			}
+			newPod := oldPod.DeepCopy()
+			newPod.Annotations = deployment.Spec.Template.Annotations
+			newPod.Name = "pooler-replacement-new-name"
+			newPod.UID = "new-uid"
+			newPod.Status = v1.PodStatus{Phase: v1.PodRunning, Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}}}
+			if tt.waitForReady || tt.neverReady {
+				newPod.Status.Conditions[0].Status = v1.ConditionFalse
+			}
+			setTestPodIRSA(newPod, tt.newRole)
+			rotations := 0
+			observations := make(map[string]int)
+			if tt.waitForReady {
+				clientSet.PrependReactor("list", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+					for _, name := range []string{newPod.Name, "second-pooler-replacement"} {
+						object, err := clientSet.Tracker().Get(v1.SchemeGroupVersion.WithResource("pods"), "default", name)
+						if err != nil {
+							continue
+						}
+						observations[name]++
+						if observations[name] >= 2 {
+							ready := object.(*v1.Pod)
+							ready.Status.Conditions[0].Status = v1.ConditionTrue
+							assert.NoError(t, clientSet.Tracker().Update(v1.SchemeGroupVersion.WithResource("pods"), ready, "default"))
+						}
+					}
+					return false, nil, nil
+				})
+			}
+			clientSet.PrependReactor("delete", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				rotations++
+				if tt.twoReplicas && rotations > 1 {
+					object, err := clientSet.Tracker().Get(v1.SchemeGroupVersion.WithResource("pods"), "default", newPod.Name)
+					assert.NoError(t, err)
+					assert.Equal(t, v1.ConditionTrue, object.(*v1.Pod).Status.Conditions[0].Status, "replacement must be ready before deleting the next replica")
+				}
+				deletedName := action.(k8stesting.DeleteAction).GetName()
+				if err := clientSet.Tracker().Delete(v1.SchemeGroupVersion.WithResource("pods"), "default", deletedName); err != nil {
+					return true, nil, err
+				}
+				replacement := newPod.DeepCopy()
+				if deletedName != oldPod.Name {
+					replacement.Name = "second-pooler-replacement"
+					replacement.UID = "second-new-uid"
+				}
+				if err := clientSet.Tracker().Add(replacement); err != nil {
+					return true, nil, err
+				}
+				return true, nil, nil
+			})
+			assert.NoError(t, c.syncPodServiceAccount())
+			for attempt := 0; attempt < 3; attempt++ {
+				_, err := c.syncConnectionPoolerWorker(nil, c.Postgresql.DeepCopy(), poolerRole)
+				if tt.wantError && (attempt == 0 || tt.neverReady || tt.missingReplica) {
+					assert.ErrorContains(t, err, "IRSA")
+				} else {
+					assert.NoError(t, err)
+				}
+			}
+			assert.Equal(t, tt.wantRotations, rotations)
+			if tt.wantRotations > 0 {
+				admitted, err := clientSet.CoreV1().Pods("default").Get(context.TODO(), newPod.Name, metav1.GetOptions{})
+				assert.NoError(t, err)
+				assert.NotEqual(t, oldPod.Name, admitted.Name)
+				assert.Empty(t, c.podSubscribers, "Deployment replacement must not wait on the deleted pod name")
+			}
+		})
 	}
 }
 

@@ -50,8 +50,12 @@ func (c *Cluster) Sync(newSpec *acidv1.Postgresql) error {
 	c.setSpec(newSpec)
 
 	defer func() {
-		if err != nil {
-			c.logger.Warningf("error while syncing cluster state: %v", err)
+		if err != nil || c.irsaAdmissionPending {
+			if err != nil {
+				c.logger.Warningf("error while syncing cluster state: %v", err)
+			} else {
+				c.logger.Warn("IRSA admission remains incomplete; cluster reconciliation completed with pod rotation deferred")
+			}
 			newSpec.Status.PostgresClusterStatus = acidv1.ClusterStatusSyncFailed
 		} else if !c.Status.Running() {
 			newSpec.Status.PostgresClusterStatus = acidv1.ClusterStatusRunning
@@ -578,7 +582,7 @@ func (c *Cluster) syncStatefulSet() error {
 
 	pods, err := c.listPods()
 	if err != nil {
-		c.logger.Warnf("could not list pods of the statefulset: %v", err)
+		return fmt.Errorf("could not list pods of the statefulset: %w", err)
 	}
 
 	// NB: Be careful to consider the codepath that acts on podsRollingUpdateRequired before returning early.
@@ -615,6 +619,7 @@ func (c *Cluster) syncStatefulSet() error {
 		if err != nil {
 			return fmt.Errorf("could not generate statefulset: %v", err)
 		}
+		annotationsChanged, _ := c.compareAnnotations(sset.Spec.Template.Annotations, desiredSts.Spec.Template.Annotations, nil)
 		c.logger.Debug("syncing statefulsets")
 		// check if there are still pods with a rolling update annotation
 		for _, pod := range pods {
@@ -699,6 +704,11 @@ func (c *Cluster) syncStatefulSet() error {
 			}
 
 			if !shouldDeferUpdate || lazyUpdate {
+				if annotationsChanged {
+					if err := c.resetIRSAAdmissionFailures(pods); err != nil {
+						return err
+					}
+				}
 				c.logStatefulSetChanges(c.Statefulset, desiredSts, false, cmp.reasons)
 
 				if !cmp.replace {
@@ -758,14 +768,71 @@ func (c *Cluster) syncStatefulSet() error {
 		}
 	}
 
+	pods, err = c.listPods()
+	if err != nil {
+		return err
+	}
+	desiredReplicas := c.getNumberOfInstances(&c.Spec)
+	desiredPods := make([]v1.Pod, 0, len(pods))
+	for _, pod := range pods {
+		if c.podIsWithinDesiredReplicas(&pod, desiredReplicas) {
+			desiredPods = append(desiredPods, pod)
+		}
+	}
+	irsaPods, coolingDownIRSA, err := c.podsRequiringIRSARotation(desiredPods)
+	if err != nil {
+		return fmt.Errorf("could not reconcile admitted pod IRSA configuration: %w", err)
+	}
+	c.irsaAdmissionPending = len(irsaPods)+len(coolingDownIRSA) > 0
+	podByName := make(map[spec.NamespacedName]*v1.Pod, len(pods))
+	unhealthyAdmission := make(map[spec.NamespacedName]bool)
+	for index := range pods {
+		pod := &pods[index]
+		name := util.NameFromMeta(pod.ObjectMeta)
+		podByName[name] = pod
+		unhealthyAdmission[name] = c.podIRSAInjectionError(pod) != nil
+	}
+	eligibleIRSARepair := make(map[spec.NamespacedName]bool, len(irsaPods))
+	for _, pod := range irsaPods {
+		eligibleIRSARepair[util.NameFromMeta(pod.ObjectMeta)] = true
+	}
+	readyToRecreate := make([]v1.Pod, 0, len(podsToRecreate))
+	queued := make(map[spec.NamespacedName]bool)
+	for _, pod := range podsToRecreate {
+		if !c.podIsWithinDesiredReplicas(&pod, desiredReplicas) {
+			continue
+		}
+		name := util.NameFromMeta(pod.ObjectMeta)
+		if unhealthyAdmission[name] && !eligibleIRSARepair[name] {
+			continue
+		}
+		if current := podByName[name]; current != nil {
+			readyToRecreate = append(readyToRecreate, *current)
+			queued[name] = true
+		}
+	}
+	podsToRecreate = readyToRecreate
+	for _, pod := range irsaPods {
+		podName := util.NameFromMeta(pod.ObjectMeta)
+		if !queued[podName] {
+			if err := c.markRollingUpdateForPod(&pod, "admitted IRSA role or token injection does not match the expected configuration"); err != nil {
+				return err
+			}
+			podsToRecreate = append(podsToRecreate, pod)
+			queued[podName] = true
+		}
+	}
+	readyCandidates := make([]spec.NamespacedName, 0, len(switchoverCandidates))
+	for _, candidate := range switchoverCandidates {
+		if podByName[candidate] != nil && !queued[candidate] && !unhealthyAdmission[candidate] {
+			readyCandidates = append(readyCandidates, candidate)
+		}
+	}
+	switchoverCandidates = readyCandidates
+
 	// apply PostgreSQL parameters that can only be set via the Patroni API.
 	// it is important to do it after the statefulset pods are there, but before the rolling update
 	// since those parameters require PostgreSQL restart.
-	pods, err = c.listPods()
-	if err != nil {
-		c.logger.Warnf("could not get list of pods to apply PostgreSQL parameters only to be set via Patroni API: %v", err)
-	}
-
 	requiredPgParameters := make(map[string]string)
 	for k, v := range c.Spec.Parameters {
 		requiredPgParameters[k] = v
@@ -810,6 +877,14 @@ func (c *Cluster) syncStatefulSet() error {
 			c.eventRecorder.Event(c.GetReference(), v1.EventTypeNormal, "Update", "Performing rolling update")
 			if err := c.recreatePods(podsToRecreate, switchoverCandidates); err != nil {
 				return fmt.Errorf("could not recreate pods: %v", err)
+			}
+			if admittedPods, err := c.listPods(); err == nil {
+				c.irsaAdmissionPending = false
+				for _, pod := range admittedPods {
+					if c.podIsWithinDesiredReplicas(&pod, desiredReplicas) && c.podIRSAInjectionError(&pod) != nil {
+						c.irsaAdmissionPending = true
+					}
+				}
 			}
 			c.eventRecorder.Event(c.GetReference(), v1.EventTypeNormal, "Update", "Rolling update done - pods have been recreated")
 		} else {
@@ -1923,18 +1998,21 @@ func (c *Cluster) syncPodServiceAccount() error {
 			changed = true
 		}
 	} else {
-		if _, ok := sa.Annotations[constants.IRSAAnnotation]; ok {
+		if _, exists := sa.Annotations[constants.IRSAAnnotation]; exists {
 			delete(sa.Annotations, constants.IRSAAnnotation)
 			changed = true
 		}
 	}
 
 	if changed {
-		if _, err = c.KubeClient.ServiceAccounts(c.Namespace).Update(context.TODO(), sa, metav1.UpdateOptions{}); err != nil {
-			return fmt.Errorf("could not update pod service account %q: %v", sa.Name, err)
+		updated, updateErr := c.KubeClient.ServiceAccounts(c.Namespace).Update(context.TODO(), sa, metav1.UpdateOptions{})
+		if updateErr != nil {
+			return fmt.Errorf("could not update pod service account %q: %v", sa.Name, updateErr)
 		}
+		sa = updated
 		c.logger.Infof("synced annotations on pod service account %q", sa.Name)
 	}
+	c.podServiceAccount = sa.DeepCopy()
 
 	if c.OpConfig.IRSARoleARN != "" {
 		c.logIRSAMigrationProgress()
@@ -1959,8 +2037,8 @@ func (c *Cluster) logIRSAMigrationProgress() {
 	}
 
 	if remaining > 0 {
-		c.logger.Infof("IRSA migration in progress: %d/%d pods still carry kube2iam annotation, will be removed on next rotation", remaining, total)
+		c.logger.Infof("IRSA migration: %d/%d observed pods still carry the kube2iam annotation; pod rotation and IRSA token injection have not been verified", remaining, total)
 	} else {
-		c.logger.Infof("IRSA migration complete: all %d pods have rotated, kube2iam annotation fully drained", total)
+		c.logger.Infof("IRSA migration: none of %d observed pods carry the kube2iam annotation; pod rotation and IRSA token injection have not been verified", total)
 	}
 }
