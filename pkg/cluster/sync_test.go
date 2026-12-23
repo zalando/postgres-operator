@@ -3,6 +3,8 @@ package cluster
 import (
 	"bytes"
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"fmt"
 	"io"
 	"net/http"
@@ -1231,4 +1233,160 @@ func TestRetryPatroniSlotDeletionAfterPatchFailure(t *testing.T) {
 	patched, _, err = cluster.checkAndSetGlobalPostgreSQLConfiguration(pod, effective, cluster.Spec.Patroni, nil, nil)
 	assert.NoError(t, err)
 	assert.False(t, patched, "successful deletion must not be sent again")
+}
+
+type replicationUserRows struct {
+	fakeRows
+}
+
+func (r *replicationUserRows) Columns() []string {
+	return []string{"rolname", "rolpassword", "rolsuper", "rolinherit", "rolcreaterole", "rolcreatedb", "rolcanlogin", "setconfig", "memberof"}
+}
+
+// replicationUserConn is a database where the replication user has an outdated password
+type replicationUserConn struct {
+	mockConn
+	queryErr error
+	onExec   func(query string)
+}
+
+func (c *replicationUserConn) Connect(context.Context) (driver.Conn, error) { return c, nil }
+func (c *replicationUserConn) Driver() driver.Driver                        { return nil }
+
+func (c *replicationUserConn) QueryContext(context.Context, string, []driver.NamedValue) (driver.Rows, error) {
+	return &replicationUserRows{fakeRows{
+		rows: [][]driver.Value{{"standby", "md5outdated", false, true, false, false, true, nil, nil}},
+	}}, c.queryErr
+}
+
+func (c *replicationUserConn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+	c.onExec(query)
+	return driver.ResultNoRows, nil
+}
+
+func TestSyncReplicationUserBeforeRollingUpdate(t *testing.T) {
+	clusterName := "acid-test-cluster-rotation"
+	alterRole, deleteReplica := `ALTER ROLE "standby"`, "delete "+clusterName+"-1"
+
+	tests := []struct {
+		subtest          string
+		inPlaceRotation  []string
+		standbyCluster   *acidv1.StandbyDescription
+		dbAccessDisabled bool
+		dbError          error
+		expectedEvents   []string
+	}{
+		{
+			subtest:         "password is changed in the database before pods are recreated",
+			inPlaceRotation: []string{"standby"},
+			expectedEvents:  []string{alterRole, deleteReplica},
+		},
+		{
+			subtest:         "rolling update is not blocked by database errors",
+			inPlaceRotation: []string{"standby"},
+			dbError:         errors.New("database is not available"),
+			expectedEvents:  []string{deleteReplica},
+		},
+		{
+			subtest:         "roles are not synced first without in-place rotation of the replication user",
+			inPlaceRotation: []string{"foo"},
+			expectedEvents:  []string{deleteReplica},
+		},
+		{
+			subtest:         "roles are not synced in a standby cluster",
+			inPlaceRotation: []string{"standby"},
+			standbyCluster:  &acidv1.StandbyDescription{StandbyHost: "source.example.com"},
+			expectedEvents:  []string{deleteReplica},
+		},
+		{
+			subtest:          "roles are not synced when database access is disabled",
+			inPlaceRotation:  []string{"standby"},
+			dbAccessDisabled: true,
+			expectedEvents:   []string{deleteReplica},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.subtest, func(t *testing.T) {
+			client, clientSet := newFakeK8sAnnotationsClient()
+			mockClient := mocks.NewMockHTTPClient(gomock.NewController(t))
+			mockClient.EXPECT().Get(gomock.Any()).DoAndReturn(func(string) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(`{"postgresql": {"parameters": {"max_connections": 50}}, "ttl": 20}`)),
+				}, nil
+			}).AnyTimes()
+
+			pg := acidv1.Postgresql{
+				ObjectMeta: metav1.ObjectMeta{Name: clusterName, Namespace: namespace},
+				Spec: acidv1.PostgresSpec{
+					NumberOfInstances:              2,
+					StandbyCluster:                 tt.standbyCluster,
+					UsersWithInPlaceSecretRotation: tt.inPlaceRotation,
+					Volume:                         acidv1.Volume{Size: "1Gi"},
+				},
+			}
+			_, err := client.Postgresqls(namespace).Create(context.TODO(), &pg, metav1.CreateOptions{})
+			assert.NoError(t, err)
+
+			cluster := New(
+				Config{
+					OpConfig: config.Config{
+						Auth: config.Auth{
+							SecretNameTemplate:  "{username}.{cluster}.credentials",
+							SuperUsername:       "postgres",
+							ReplicationUsername: "standby",
+						},
+						EnableDBAccess:          !tt.dbAccessDisabled,
+						KubernetesUseConfigMaps: util.True(),
+						PatroniAPICheckInterval: &metav1.Duration{Duration: time.Millisecond},
+						PatroniAPICheckTimeout:  &metav1.Duration{Duration: 10 * time.Millisecond},
+						PodManagementPolicy:     "ordered_ready",
+						PodServiceAccountName:   "postgres-pod",
+						Resources: config.Resources{
+							ClusterLabels:          map[string]string{"application": "spilo"},
+							ClusterNameLabel:       "cluster-name",
+							DefaultCPURequest:      "300m",
+							DefaultCPULimit:        "300m",
+							DefaultMemoryRequest:   "300Mi",
+							DefaultMemoryLimit:     "300Mi",
+							MaxInstances:           -1,
+							PodDeletionWaitTimeout: &metav1.Duration{Duration: time.Second},
+							PodRoleLabel:           "spilo-role",
+							ResourceCheckInterval:  &metav1.Duration{Duration: time.Millisecond},
+							ResourceCheckTimeout:   &metav1.Duration{Duration: 10 * time.Millisecond},
+						},
+					},
+				}, client, pg, logger, record.NewFakeRecorder(10))
+			cluster.patroni = patroni.New(patroniLogger, mockClient)
+
+			_, err = cluster.createStatefulSet()
+			assert.NoError(t, err)
+			for i, role := range []PostgresRole{Master, Replica} {
+				pod := v1.Pod{ObjectMeta: metav1.ObjectMeta{
+					Name:        fmt.Sprintf("%s-%d", clusterName, i),
+					Namespace:   namespace,
+					Labels:      cluster.roleLabelsSet(false, role),
+					Annotations: map[string]string{rollingUpdatePodAnnotationKey: "true"},
+				}, Status: v1.PodStatus{PodIP: "192.0.2.1"}}
+				_, err = client.Pods(namespace).Create(context.TODO(), &pod, metav1.CreateOptions{})
+				assert.NoError(t, err)
+			}
+
+			events := make([]string, 0)
+			cluster.pgDb = sql.OpenDB(&replicationUserConn{queryErr: tt.dbError, onExec: func(query string) {
+				if strings.Contains(query, alterRole) {
+					events = append(events, alterRole)
+				}
+			}})
+			// only the order of events matters here, so the sync ends with the first deleted pod
+			clientSet.PrependReactor("delete", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				events = append(events, "delete "+action.(k8stesting.DeleteAction).GetName())
+				return true, nil, errors.New("stop here")
+			})
+
+			assert.ErrorContains(t, cluster.Sync(pg.DeepCopy()), "stop here")
+			assert.Equal(t, tt.expectedEvents, events)
+		})
+	}
 }
