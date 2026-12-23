@@ -536,11 +536,17 @@ func (c *Cluster) connectionPoolerAffinity(role PostgresRole) *v1.Affinity {
 	nodeAffinity := c.nodeAffinity(c.OpConfig.NodeReadinessLabel, c.Spec.NodeAffinity)
 	if c.OpConfig.EnablePodAntiAffinity {
 		labelsSet := labels.Set(c.connectionPoolerLabels(role, false).MatchLabels)
+		// the pooler is a Deployment and can need a softer rule than the statefulset,
+		// e.g. when it runs more replicas than there are zones
+		preferredDuringScheduling := c.OpConfig.PodAntiAffinityPreferredDuringScheduling
+		if preferred := c.OpConfig.ConnectionPooler.PodAntiAffinityPreferredDuringScheduling; preferred != nil {
+			preferredDuringScheduling = *preferred
+		}
 		return podAffinity(
 			labelsSet,
 			c.OpConfig.PodAntiAffinityTopologyKey,
 			nodeAffinity,
-			c.OpConfig.PodAntiAffinityPreferredDuringScheduling,
+			preferredDuringScheduling,
 			true,
 		)
 	}
