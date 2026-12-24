@@ -2,17 +2,22 @@ package cluster
 
 import (
 	"context"
+	"encoding/csv"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"path"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Masterminds/semver/v3"
 
 	appsv1 "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
@@ -34,6 +39,196 @@ func (c *Cluster) listPods() ([]v1.Pod, error) {
 	}
 
 	return pods.Items, nil
+}
+
+const irsaAdmissionFailureAnnotation = "zalando-postgres-operator-irsa-admission-failed"
+
+const irsaAdmissionMaxAttempts = 3
+const irsaAdmissionRetryDelay = time.Minute
+const irsaAdmissionRecoveryDelay = 30 * time.Minute
+
+type irsaAdmissionFailure struct {
+	Attempts   int       `json:"attempts"`
+	RetryAfter time.Time `json:"retryAfter"`
+}
+
+func (c *Cluster) irsaFailureForPod(pod *v1.Pod) (irsaAdmissionFailure, error) {
+	if c.OpConfig.IRSARoleARN == "" {
+		return irsaAdmissionFailure{}, nil
+	}
+	if cached, ok := c.irsaAdmissionFailures.Load(pod.UID); ok {
+		return cached.(irsaAdmissionFailure), nil
+	}
+	value := pod.Annotations[irsaAdmissionFailureAnnotation]
+	if value == "" {
+		return irsaAdmissionFailure{}, nil
+	}
+	if value == "true" {
+		return irsaAdmissionFailure{Attempts: 1, RetryAfter: pod.CreationTimestamp.Add(irsaAdmissionRetryDelay)}, nil
+	}
+	var failure irsaAdmissionFailure
+	if err := json.Unmarshal([]byte(value), &failure); err != nil || failure.Attempts < 1 {
+		return failure, fmt.Errorf("pod %q has invalid IRSA retry state; clear %s", pod.Name, irsaAdmissionFailureAnnotation)
+	}
+	return failure, nil
+}
+
+func (c *Cluster) resetIRSAAdmissionFailures(pods []v1.Pod) error {
+	if c.OpConfig.IRSARoleARN == "" {
+		return nil
+	}
+	patch, err := json.Marshal(map[string]interface{}{"metadata": map[string]interface{}{"annotations": map[string]interface{}{irsaAdmissionFailureAnnotation: nil}}})
+	if err != nil {
+		return err
+	}
+	for _, pod := range pods {
+		if pod.Annotations[irsaAdmissionFailureAnnotation] != "" {
+			if _, err := c.KubeClient.Pods(pod.Namespace).Patch(context.TODO(), pod.Name, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
+				return fmt.Errorf("could not reset IRSA retry state after pod-template correction: %w", err)
+			}
+		}
+		c.irsaAdmissionFailures.Delete(pod.UID)
+	}
+	return nil
+}
+
+func irsaContainers(pod *v1.Pod) []v1.Container {
+	skipped := make(map[string]bool)
+	if names, err := csv.NewReader(strings.NewReader(pod.Annotations["eks.amazonaws.com/skip-containers"])).Read(); err == nil {
+		for _, name := range names {
+			skipped[name] = true
+		}
+	}
+	containers := make([]v1.Container, 0)
+	for _, group := range [][]v1.Container{pod.Spec.InitContainers, pod.Spec.Containers} {
+		for _, container := range group {
+			if !skipped[container.Name] {
+				containers = append(containers, container)
+			}
+		}
+	}
+	return containers
+}
+
+func podIRSAInjectionError(pod *v1.Pod, roleARN, audience string) error {
+	if roleARN == "" {
+		return nil
+	}
+	for _, container := range irsaContainers(pod) {
+		roleFound := false
+		tokenPath := ""
+		for _, env := range container.Env {
+			if env.Name == "AWS_ROLE_ARN" {
+				if env.ValueFrom != nil || env.Value != roleARN {
+					return fmt.Errorf("pod %q container %q was admitted without the configured AWS_ROLE_ARN %q", pod.Name, container.Name, roleARN)
+				}
+				roleFound = true
+			}
+			if env.Name == "AWS_WEB_IDENTITY_TOKEN_FILE" && env.ValueFrom == nil {
+				tokenPath = env.Value
+			}
+		}
+		if !roleFound {
+			return fmt.Errorf("pod %q container %q was admitted without the configured AWS_ROLE_ARN %q", pod.Name, container.Name, roleARN)
+		}
+		injected := false
+		for _, mount := range container.VolumeMounts {
+			for _, volume := range pod.Spec.Volumes {
+				if volume.Name != mount.Name || volume.Projected == nil {
+					continue
+				}
+				for _, source := range volume.Projected.Sources {
+					if source.ServiceAccountToken != nil && source.ServiceAccountToken.Audience == audience &&
+						path.Join(mount.MountPath, source.ServiceAccountToken.Path) == tokenPath {
+						injected = true
+					}
+				}
+			}
+		}
+		if !injected {
+			return fmt.Errorf("pod %q container %q is missing the admitted IRSA token environment or projected token mount with audience %q", pod.Name, container.Name, audience)
+		}
+	}
+	return nil
+}
+
+func (c *Cluster) expectedIRSAAudience() string {
+	audience := "sts.amazonaws.com"
+	if c.podServiceAccount != nil {
+		if configured := c.podServiceAccount.Annotations["eks.amazonaws.com/audience"]; configured != "" {
+			audience = configured
+		}
+	}
+	return audience
+}
+
+func (c *Cluster) validateIRSAEnvironmentOverrides(template *v1.PodTemplateSpec) error {
+	if c.OpConfig.IRSARoleARN == "" {
+		return nil
+	}
+	pod := &v1.Pod{ObjectMeta: template.ObjectMeta, Spec: template.Spec}
+	for _, container := range irsaContainers(pod) {
+		for _, env := range container.Env {
+			if env.Name == "AWS_ROLE_ARN" || env.Name == "AWS_WEB_IDENTITY_TOKEN_FILE" {
+				return fmt.Errorf("container %q %s override conflicts with operator-managed IRSA: either web-identity variable prevents webhook env injection; remove the override or exclude the container with eks.amazonaws.com/skip-containers", container.Name, env.Name)
+			}
+		}
+	}
+	return nil
+}
+
+func (c *Cluster) podIRSAInjectionError(pod *v1.Pod) error {
+	return podIRSAInjectionError(pod, c.OpConfig.IRSARoleARN, c.expectedIRSAAudience())
+}
+
+func (c *Cluster) podsRequiringIRSARotation(pods []v1.Pod) (stale, coolingDown []v1.Pod, err error) {
+	stale = make([]v1.Pod, 0)
+	coolingDown = make([]v1.Pod, 0)
+	for _, pod := range pods {
+		admissionErr := c.podIRSAInjectionError(&pod)
+		if admissionErr != nil {
+			failure, err := c.irsaFailureForPod(&pod)
+			if err != nil {
+			return nil, nil, err
+			}
+			if time.Now().Before(failure.RetryAfter) {
+				c.logger.Warnf("%v; deferring IRSA rotation until %s", admissionErr, failure.RetryAfter.Format(time.RFC3339))
+				coolingDown = append(coolingDown, pod)
+				continue
+			}
+			stale = append(stale, pod)
+		}
+	}
+	return stale, coolingDown, nil
+}
+
+func (c *Cluster) verifyRecreatedPodIRSA(pod *v1.Pod, attempts int) error {
+	if err := c.podIRSAInjectionError(pod); err != nil {
+		c.irsaAdmissionPending = true
+		attempts = min(attempts+1, irsaAdmissionMaxAttempts)
+		delay := irsaAdmissionRetryDelay
+		if attempts >= irsaAdmissionMaxAttempts {
+			delay = irsaAdmissionRecoveryDelay
+		}
+		failure := irsaAdmissionFailure{Attempts: attempts, RetryAfter: time.Now().Add(delay)}
+		c.irsaAdmissionFailures.Store(pod.UID, failure)
+		c.logger.Errorf("IRSA admission failed after pod recreation: %v", err)
+		c.eventRecorder.Eventf(c.GetReference(), v1.EventTypeWarning, "IRSAAdmissionFailed", "%v", err)
+		value, patchErr := json.Marshal(failure)
+		var patch []byte
+		if patchErr == nil {
+			patch, patchErr = metaAnnotationsPatch(map[string]string{irsaAdmissionFailureAnnotation: string(value)})
+		}
+		if patchErr == nil {
+			_, patchErr = c.KubeClient.Pods(pod.Namespace).Patch(context.TODO(), pod.Name, types.MergePatchType, []byte(patch), metav1.PatchOptions{})
+		}
+		if patchErr != nil {
+			return fmt.Errorf("%w; could not persist IRSA admission failure: %v", err, patchErr)
+		}
+		c.irsaAdmissionFailures.Delete(pod.UID)
+		return fmt.Errorf("%w; IRSA admission attempt %d/%d failed; retry after %s", err, failure.Attempts, irsaAdmissionMaxAttempts, failure.RetryAfter.Format(time.RFC3339))
+	}
+	return nil
 }
 
 func (c *Cluster) getRolePods(role PostgresRole) ([]v1.Pod, error) {
@@ -131,42 +326,57 @@ func (c *Cluster) deletePods() error {
 
 func (c *Cluster) deletePod(podName spec.NamespacedName) error {
 	c.setProcessName("deleting pod %q", podName)
-	ch := c.registerPodSubscriber(podName)
-	defer c.unregisterPodSubscriber(podName)
+	subscriber := c.registerPodSubscriber(podName)
+	defer c.unregisterPodSubscriber(subscriber)
 
-	if err := c.KubeClient.Pods(podName.Namespace).Delete(context.TODO(), podName.Name, c.deleteOptions); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), c.OpConfig.PodDeletionWaitTimeout.Duration)
+	defer cancel()
+	pods := c.KubeClient.Pods(podName.Namespace)
+	pod, err := pods.Get(ctx, podName.Name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
 		return err
 	}
+	options := c.deleteOptions
+	options.Preconditions = &metav1.Preconditions{UID: &pod.UID}
+	if pod.DeletionTimestamp == nil {
+		if err := pods.Delete(ctx, podName.Name, options); err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+	}
 
-	return c.waitForPodDeletion(ch)
+	return c.waitForPodDeletion(ctx, subscriber, pod.UID)
 }
 
-func (c *Cluster) unregisterPodSubscriber(podName spec.NamespacedName) {
-	c.logger.Debugf("unsubscribing from pod %q events", podName)
+type podSubscription struct {
+	name   spec.NamespacedName
+	notify chan struct{}
+}
+
+func (c *Cluster) unregisterPodSubscriber(subscriber *podSubscription) {
 	c.podSubscribersMu.Lock()
 	defer c.podSubscribersMu.Unlock()
 
-	ch, ok := c.podSubscribers[podName]
-	if !ok {
-		panic("subscriber for pod '" + podName.String() + "' is not found")
+	delete(c.podSubscribers[subscriber.name], subscriber)
+	if len(c.podSubscribers[subscriber.name]) == 0 {
+		delete(c.podSubscribers, subscriber.name)
 	}
-
-	delete(c.podSubscribers, podName)
-	close(ch)
 }
 
-func (c *Cluster) registerPodSubscriber(podName spec.NamespacedName) chan PodEvent {
+func (c *Cluster) registerPodSubscriber(podName spec.NamespacedName) *podSubscription {
 	c.logger.Debugf("subscribing to pod %q", podName)
 	c.podSubscribersMu.Lock()
 	defer c.podSubscribersMu.Unlock()
 
-	ch := make(chan PodEvent)
-	if _, ok := c.podSubscribers[podName]; ok {
-		panic("pod '" + podName.String() + "' is already subscribed")
+	subscriber := &podSubscription{name: podName, notify: make(chan struct{}, 1)}
+	if c.podSubscribers[podName] == nil {
+		c.podSubscribers[podName] = make(map[*podSubscription]struct{})
 	}
-	c.podSubscribers[podName] = ch
+	c.podSubscribers[podName][subscriber] = struct{}{}
 
-	return ch
+	return subscriber
 }
 
 func (c *Cluster) movePodFromEndOfLifeNode(pod *v1.Pod) (*v1.Pod, error) {
@@ -209,6 +419,11 @@ func (c *Cluster) movePodFromEndOfLifeNode(pod *v1.Pod) (*v1.Pod, error) {
 
 // MigrateMasterPod migrates master pod via failover to a replica
 func (c *Cluster) MigrateMasterPod(podName spec.NamespacedName) error {
+	if c.OpConfig.IRSARoleARN != "" || (c.OpConfig.PodServiceAccountName != "" && c.KubeClient.ServiceAccountsGetter != nil) {
+		if err := c.syncPodServiceAccount(); err != nil {
+			return fmt.Errorf("could not reconcile pod ServiceAccount before node migration: %w", err)
+		}
+	}
 	var (
 		err error
 		eol bool
@@ -247,7 +462,23 @@ func (c *Cluster) MigrateMasterPod(podName spec.NamespacedName) error {
 	masterCandidateName := podName
 	var masterCandidatePod *v1.Pod
 	if *c.Statefulset.Spec.Replicas > 1 {
-		if masterCandidateName, err = c.getSwitchoverCandidate(oldMaster); err != nil {
+		var eligible []spec.NamespacedName
+		if c.OpConfig.IRSARoleARN != "" {
+			var pods []v1.Pod
+			pods, err = c.getRolePods(Replica)
+			if err != nil {
+				return err
+			}
+			for _, pod := range pods {
+				if c.podIRSAInjectionError(&pod) == nil {
+					eligible = append(eligible, util.NameFromMeta(pod.ObjectMeta))
+				}
+			}
+			masterCandidateName, err = c.getSwitchoverCandidate(oldMaster, eligible)
+		} else {
+			masterCandidateName, err = c.getSwitchoverCandidate(oldMaster)
+		}
+		if err != nil {
 			return fmt.Errorf("could not find suitable replica pod as candidate for failover: %v", err)
 		}
 		masterCandidatePod, err = c.KubeClient.Pods(masterCandidateName.Namespace).Get(context.TODO(), masterCandidateName.Name, metav1.GetOptions{})
@@ -299,6 +530,11 @@ func (c *Cluster) MigrateMasterPod(podName spec.NamespacedName) error {
 
 // MigrateReplicaPod recreates pod on a new node
 func (c *Cluster) MigrateReplicaPod(podName spec.NamespacedName, fromNodeName string) error {
+	if c.OpConfig.IRSARoleARN != "" || (c.OpConfig.PodServiceAccountName != "" && c.KubeClient.ServiceAccountsGetter != nil) {
+		if err := c.syncPodServiceAccount(); err != nil {
+			return fmt.Errorf("could not reconcile pod ServiceAccount before node migration: %w", err)
+		}
+	}
 	replicaPod, err := c.KubeClient.Pods(podName.Namespace).Get(context.TODO(), podName.Name, metav1.GetOptions{})
 	if err != nil {
 		return fmt.Errorf("could not get pod: %v", err)
@@ -415,38 +651,62 @@ func (c *Cluster) allPodsRunning(pods []v1.Pod) bool {
 }
 
 func (c *Cluster) recreatePod(podName spec.NamespacedName) (*v1.Pod, error) {
+	var failure irsaAdmissionFailure
+	if c.OpConfig.IRSARoleARN != "" {
+		previous, err := c.KubeClient.Pods(podName.Namespace).Get(context.TODO(), podName.Name, metav1.GetOptions{})
+		if err != nil {
+			return nil, fmt.Errorf("could not read IRSA retry state before pod recreation: %w", err)
+		}
+		failure, err = c.irsaFailureForPod(previous)
+		if err != nil {
+			return nil, err
+		}
+	}
 	stopCh := make(chan struct{})
-	ch := c.registerPodSubscriber(podName)
-	defer c.unregisterPodSubscriber(podName)
+	subscriber := c.registerPodSubscriber(podName)
+	defer c.unregisterPodSubscriber(subscriber)
 	defer close(stopCh)
 
+	ctx, cancel := context.WithTimeout(context.Background(), c.OpConfig.PodDeletionWaitTimeout.Duration)
+	defer cancel()
 	pods := c.KubeClient.Pods(podName.Namespace)
-	oldPod, err := pods.Get(context.TODO(), podName.Name, metav1.GetOptions{})
-	if err != nil {
+	oldPod, err := pods.Get(ctx, podName.Name, metav1.GetOptions{})
+	if err != nil && !apierrors.IsNotFound(err) {
 		return nil, fmt.Errorf("could not get pod before recreation: %w", err)
 	}
-	deleteOptions := c.deleteOptions
-	deleteOptions.Preconditions = &metav1.Preconditions{UID: &oldPod.UID}
-	err = retryutil.Retry(1*time.Second, 5*time.Second,
-		func() (bool, error) {
-			err2 := pods.Delete(
-				context.TODO(),
-				podName.Name,
-				deleteOptions)
-			if err2 != nil {
-				return false, err2
+	var oldUID types.UID
+	if err == nil {
+		oldUID = oldPod.UID
+		deleteOptions := c.deleteOptions
+		deleteOptions.Preconditions = &metav1.Preconditions{UID: &oldUID}
+		if oldPod.DeletionTimestamp == nil {
+			err = pods.Delete(ctx, podName.Name, deleteOptions)
+			if err != nil && !apierrors.IsNotFound(err) {
+				return nil, fmt.Errorf("could not delete pod: %w", err)
 			}
-			return true, nil
-		})
-	if err != nil {
-		return nil, fmt.Errorf("could not delete pod: %w", err)
+		}
+		if err := c.waitForPodDeletion(ctx, subscriber, oldUID); err != nil {
+			return nil, err
+		}
+	} else if c.PodInformer != nil {
+		cachedPod, exists, err := c.PodInformer.GetStore().GetByKey(podName.String())
+		if err != nil {
+			return nil, fmt.Errorf("could not get cached pod before recreation: %w", err)
+		}
+		if exists {
+			oldUID = cachedPod.(*v1.Pod).UID
+		}
 	}
-
-	if err := c.waitForPodDeletion(ch); err != nil {
+	pod, err := c.waitForPodLabel(subscriber, stopCh, nil, oldUID)
+	if err != nil {
+		if admittedPod, getErr := c.KubeClient.Pods(podName.Namespace).Get(context.TODO(), podName.Name, metav1.GetOptions{}); getErr == nil {
+			if admissionErr := c.verifyRecreatedPodIRSA(admittedPod, failure.Attempts); admissionErr != nil {
+				return nil, admissionErr
+			}
+		}
 		return nil, err
 	}
-	pod, err := c.waitForPodLabel(ch, stopCh, nil)
-	if err != nil {
+	if err := c.verifyRecreatedPodIRSA(pod, failure.Attempts); err != nil {
 		return nil, err
 	}
 	c.logger.Infof("pod %q has been recreated", podName)
@@ -487,6 +747,17 @@ func (c *Cluster) recreatePods(pods []v1.Pod, switchoverCandidates []spec.Namesp
 
 	if masterPod != nil {
 		masterPodName := util.NameFromMeta(masterPod.ObjectMeta)
+		if newMasterPod == nil && len(replicas) == 0 && !podIsNotRunning(masterPod) {
+			livePods, err := c.listPods()
+			if err != nil {
+				return err
+			}
+			for _, pod := range livePods {
+				if PostgresRole(pod.Labels[c.OpConfig.PodRoleLabel]) == Replica {
+					return fmt.Errorf("postponing primary recreation: replicas exist but none are eligible for switchover")
+				}
+			}
+		}
 		// switchover if
 		// 1. we have not observed a new master pod when re-creating former replicas
 		// 2. we know possible switchover targets even when no replicas were recreated
@@ -500,7 +771,7 @@ func (c *Cluster) recreatePods(pods []v1.Pod, switchoverCandidates []spec.Namesp
 			if laggingSlots != "" {
 				return fmt.Errorf("postponing switchover, logical replication slot lag exceeds %d bytes (slot_name|lag_bytes): %s", logicalReplicationSlotLagThreshold, laggingSlots)
 			}
-			masterCandidate, err := c.getSwitchoverCandidate(masterPod)
+			masterCandidate, err := c.getSwitchoverCandidate(masterPod, replicas)
 			if err != nil {
 				// do not recreate master now so it will keep the update annotation and switchover will be retried on next sync
 				return fmt.Errorf("skipping switchover: %v", err)
@@ -523,7 +794,18 @@ func (c *Cluster) recreatePods(pods []v1.Pod, switchoverCandidates []spec.Namesp
 	return nil
 }
 
-func (c *Cluster) getSwitchoverCandidate(master *v1.Pod) (spec.NamespacedName, error) {
+func (c *Cluster) getSwitchoverCandidate(master *v1.Pod, eligibleCandidates ...[]spec.NamespacedName) (spec.NamespacedName, error) {
+	eligible := make(map[string]bool)
+	if len(eligibleCandidates) > 0 {
+		for _, candidate := range eligibleCandidates[0] {
+			if candidate.Namespace == master.Namespace {
+				eligible[candidate.Name] = true
+			}
+		}
+		if len(eligible) == 0 {
+			return spec.NamespacedName{}, fmt.Errorf("no eligible switchover candidates")
+		}
+	}
 
 	var members []patroni.ClusterMember
 	candidates := make([]patroni.ClusterMember, 0)
@@ -545,6 +827,9 @@ func (c *Cluster) getSwitchoverCandidate(master *v1.Pod) (spec.NamespacedName, e
 			// Promoting a replica in archive recovery can lose WAL not yet archived by the primary.
 			// Patroni 3.0.4 introduced detailed state; older versions report both cases as running.
 			for _, member := range members {
+				if len(eligibleCandidates) > 0 && !eligible[member.Name] {
+					continue
+				}
 				if streamingStateAvailable && member.State != "streaming" ||
 					!streamingStateAvailable && member.State != "running" {
 					continue

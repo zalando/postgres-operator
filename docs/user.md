@@ -846,6 +846,12 @@ Note, a time zone is required for `timestamp` in the format of `+00:00` (UTC).
 
 The operator will try to find the WAL location based on the configured
 `wal_[s3|gs]_bucket` or `wal_az_storage_account` and the specified `uid`.
+When `timestamp` is set and `s3_wal_path` is omitted, the operator automatically
+populates `CLONE_SCOPE` (from `clone.cluster`), `CLONE_METHOD=CLONE_WITH_WALE`,
+`CLONE_WAL_BUCKET_SCOPE_PREFIX=""`, `CLONE_WAL_S3_BUCKET` (from operator
+`wal_s3_bucket`), and `CLONE_WAL_BUCKET_SCOPE_SUFFIX=/<uid>`. See
+[Restoring physical backups](administrator.md#restoring-physical-backups) for which
+`CLONE_*` variables belong in `pod_environment_configmap`.
 You can find the UID of the source cluster in its metadata:
 
 ```yaml
@@ -1248,6 +1254,29 @@ spec:
 The `enableConnectionPooler` flag is not required when the `connectionPooler`
 section is present in the manifest. But, it can be used to disable/remove the
 pooler while keeping its configuration.
+
+By default the `connectionPooler` section configures both poolers. To give the
+replica pooler different settings, add a `replicaConnectionPooler` section
+containing only the values that should differ:
+
+```
+spec:
+  enableConnectionPooler: true
+  enableReplicaConnectionPooler: true
+  connectionPooler:
+    numberOfInstances: 2
+    mode: "transaction"
+  replicaConnectionPooler:
+    # the replica pooler runs more instances in session mode, everything
+    # else is inherited from connectionPooler
+    numberOfInstances: 4
+    mode: "session"
+```
+
+Unlike `connectionPooler`, this section does not enable anything on its own -
+`enableReplicaConnectionPooler` is still required. It also does not accept
+`schema` or `user`, because both poolers connect through the same database
+objects, which are created once per cluster from `connectionPooler`.
 
 By default, [`PgBouncer`](https://www.pgbouncer.org/) is used as connection pooler.
 To find out about pool modes read the `PgBouncer` [docs](https://www.pgbouncer.org/config.html#pooler_mode)

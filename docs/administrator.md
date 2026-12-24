@@ -632,6 +632,8 @@ configuration:
 
 By default the type of pod anti affinity is `requiredDuringSchedulingIgnoredDuringExecution`,
 you can switch to  `preferredDuringSchedulingIgnoredDuringExecution` by setting `pod_antiaffinity_preferred_during_scheduling: true`.
+The connection pooler pods follow the same setting unless `connection_pooler_pod_antiaffinity_preferred_during_scheduling`
+is set, e.g. to keep the rule required for Postgres but only preferred for the pooler.
 
 By default the topology key for the pod anti affinity is set to
 `kubernetes.io/hostname`, you can set another topology key e.g.
@@ -1176,10 +1178,17 @@ WALE_S3_PREFIX=$WAL_S3_BUCKET/spilo/{WAL_BUCKET_SCOPE_PREFIX}{SCOPE}{WAL_BUCKET_
 The operator sets the prefix to an empty string so that spilo will generate it
 from the configured `WAL_S3_BUCKET`.
 
-:warning: When you overwrite the configuration by defining `WAL_S3_BUCKET` in
-the [pod_environment_configmap](#custom-pod-environment-variables) you have
-to set `WAL_BUCKET_SCOPE_PREFIX = ""`, too. Otherwise Spilo will not find
-the physical backups on restore (next chapter).
+:warning: When you define `WAL_S3_BUCKET` only in
+the [pod_environment_configmap](#custom-pod-environment-variables) or in `spec.env`
+while leaving `wal_s3_bucket` (and `wal_gs_bucket` / `wal_az_storage_account`)
+empty in the operator configuration, the operator does not inject
+`WAL_BUCKET_SCOPE_PREFIX=""` or `WAL_BUCKET_SCOPE_SUFFIX=/<uid>`. Without
+`WAL_BUCKET_SCOPE_SUFFIX`, Spilo omits the cluster UID from the S3 prefix
+(`s3://<bucket>/spilo/<cluster>/wal/...`), so clusters with the same name can write
+to the same path and UID-based cloning or in-place restores will not match. Setting
+a non-empty `wal_s3_bucket` in the operator configuration makes the operator inject
+`WAL_BUCKET_SCOPE_SUFFIX=/<uid>` and `WAL_BUCKET_SCOPE_PREFIX=""` while still
+allowing per-cluster `WAL_S3_BUCKET` overrides in `spec.env` or `pod_environment_configmap`.
 
 When the `AWS_REGION` is set, `AWS_ENDPOINT` and `WALE_S3_ENDPOINT` are
 generated automatically. `WALG_S3_PREFIX` is identical to `WALE_S3_PREFIX`.
@@ -1406,9 +1415,18 @@ behind). You can test restoring backups by [cloning](user.md#how-to-clone-an-exi
 clusters.
 
 If you need to provide a [custom clone environment](#custom-pod-environment-variables)
-copy existing variables about your setup (backup location, prefix, access
-keys etc.) and prepend the `CLONE_` prefix to get them copied to the correct
-directory within Spilo.
+copy shared S3/GCS endpoint, restore-mode, and credential variables about your setup
+and prepend the `CLONE_` prefix to get them copied to the correct directory within
+Spilo.
+
+When cloning a cluster via `spec.clone` (`timestamp` set), the operator
+automatically populates `CLONE_SCOPE` from `spec.clone.cluster`, `CLONE_METHOD`
+(`CLONE_WITH_WALE`), `CLONE_TARGET_TIME`, and `CLONE_WAL_BUCKET_SCOPE_PREFIX=""`
+(plus `CLONE_WAL_S3_BUCKET` from operator `wal_s3_bucket` and
+`CLONE_WAL_BUCKET_SCOPE_SUFFIX=/<uid>` when `s3_wal_path` is empty). Do not set
+`CLONE_METHOD`, `CLONE_WAL_*_BUCKET`, or `CLONE_WALE_*_PREFIX` globally in
+`pod_environment_configmap`: on clusters without a `spec.clone` section, `CLONE_SCOPE`
+is unset and Spilo logs `WARNING - Cloning with WAL-E is only possible when CLONE_WALE_*_PREFIX or CLONE_WALG_*_PREFIX or CLONE_WAL_*_BUCKET and CLONE_SCOPE are set.`
 
 ```yaml
 apiVersion: v1

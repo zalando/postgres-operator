@@ -89,6 +89,54 @@ func (c *Cluster) needConnectionPoolerUser(oldSpec, newSpec *acidv1.PostgresSpec
 			c.poolerUser(oldSpec) != c.poolerUser(newSpec))
 }
 
+func (c *Cluster) connectionPoolerLookupConfig(spec *acidv1.PostgresSpec) (string, string) {
+	specSchema := ""
+	specUser := ""
+
+	if spec.ConnectionPooler != nil {
+		specSchema = spec.ConnectionPooler.Schema
+		specUser = spec.ConnectionPooler.User
+	}
+
+	return util.Coalesce(specSchema, c.OpConfig.ConnectionPooler.Schema),
+		util.Coalesce(specUser, c.OpConfig.ConnectionPooler.User)
+}
+
+// effectiveConnectionPoolerSpec returns the pooler configuration that applies to
+// role. For the replica pooler, values set in replicaConnectionPooler win, and
+// anything left unset there falls back to connectionPooler - so a manifest that
+// does not use replicaConnectionPooler keeps the behaviour it has today. The
+// result is never nil, which removes the nil check each caller used to repeat.
+func effectiveConnectionPoolerSpec(spec *acidv1.PostgresSpec, role PostgresRole) *acidv1.ConnectionPooler {
+	effective := &acidv1.ConnectionPooler{}
+	if spec.ConnectionPooler != nil {
+		*effective = *spec.ConnectionPooler
+	}
+
+	if role != Replica || spec.ReplicaConnectionPooler == nil {
+		return effective
+	}
+
+	override := spec.ReplicaConnectionPooler
+	if override.NumberOfInstances != nil {
+		effective.NumberOfInstances = override.NumberOfInstances
+	}
+	if override.Mode != "" {
+		effective.Mode = override.Mode
+	}
+	if override.DockerImage != "" {
+		effective.DockerImage = override.DockerImage
+	}
+	if override.MaxDBConnections != nil {
+		effective.MaxDBConnections = override.MaxDBConnections
+	}
+	if override.Resources != nil {
+		effective.Resources = override.Resources
+	}
+
+	return effective
+}
+
 func (c *Cluster) poolerUser(spec *acidv1.PostgresSpec) string {
 	connectionPoolerSpec := spec.ConnectionPooler
 	if connectionPoolerSpec == nil {
@@ -221,12 +269,9 @@ func (c *Cluster) generateConnectionPoolerAuthSecret(connectionPooler *Connectio
 //
 // RESERVE_SIZE is how many additional connections to allow for a pooler.
 
-func (c *Cluster) getConnectionPoolerEnvVars() []v1.EnvVar {
+func (c *Cluster) getConnectionPoolerEnvVars(role PostgresRole) []v1.EnvVar {
 	spec := &c.Spec
-	connectionPoolerSpec := spec.ConnectionPooler
-	if connectionPoolerSpec == nil {
-		connectionPoolerSpec = &acidv1.ConnectionPooler{}
-	}
+	connectionPoolerSpec := effectiveConnectionPoolerSpec(spec, role)
 	effectiveMode := util.Coalesce(
 		connectionPoolerSpec.Mode,
 		c.OpConfig.ConnectionPooler.Mode)
@@ -294,10 +339,7 @@ func (c *Cluster) getConnectionPoolerEnvVars() []v1.EnvVar {
 func (c *Cluster) generateConnectionPoolerPodTemplate(role PostgresRole) (
 	*v1.PodTemplateSpec, error) {
 	spec := &c.Spec
-	connectionPoolerSpec := spec.ConnectionPooler
-	if connectionPoolerSpec == nil {
-		connectionPoolerSpec = &acidv1.ConnectionPooler{}
-	}
+	connectionPoolerSpec := effectiveConnectionPoolerSpec(spec, role)
 	gracePeriod := int64(util.CoalesceDuration(c.OpConfig.PodTerminateGracePeriod, "5m").Seconds())
 	resources, err := c.generateResourceRequirements(
 		connectionPoolerSpec.Resources,
@@ -357,7 +399,7 @@ func (c *Cluster) generateConnectionPoolerPodTemplate(role PostgresRole) (
 			},
 		},
 	}
-	envVars = append(envVars, c.getConnectionPoolerEnvVars()...)
+	envVars = append(envVars, c.getConnectionPoolerEnvVars(role)...)
 
 	infraRolesList := make([]string, 0)
 	for infraRoleName := range c.InfrastructureRoles {
@@ -480,21 +522,35 @@ func (c *Cluster) generateConnectionPoolerPodTemplate(role PostgresRole) (
 		},
 	}
 
-	nodeAffinity := c.nodeAffinity(c.OpConfig.NodeReadinessLabel, spec.NodeAffinity)
+	podTemplate.Spec.Affinity = c.connectionPoolerAffinity(role)
+
+	if err := c.validateIRSAEnvironmentOverrides(podTemplate); err != nil {
+		return nil, err
+	}
+	return podTemplate, nil
+}
+
+// connectionPoolerAffinity returns the affinity the pooler pods of the given
+// role are expected to have, based on the current operator configuration.
+func (c *Cluster) connectionPoolerAffinity(role PostgresRole) *v1.Affinity {
+	nodeAffinity := c.nodeAffinity(c.OpConfig.NodeReadinessLabel, c.Spec.NodeAffinity)
 	if c.OpConfig.EnablePodAntiAffinity {
 		labelsSet := labels.Set(c.connectionPoolerLabels(role, false).MatchLabels)
-		podTemplate.Spec.Affinity = podAffinity(
+		// the pooler is a Deployment and can need a softer rule than the statefulset,
+		// e.g. when it runs more replicas than there are zones
+		preferredDuringScheduling := c.OpConfig.PodAntiAffinityPreferredDuringScheduling
+		if preferred := c.OpConfig.ConnectionPooler.PodAntiAffinityPreferredDuringScheduling; preferred != nil {
+			preferredDuringScheduling = *preferred
+		}
+		return podAffinity(
 			labelsSet,
 			c.OpConfig.PodAntiAffinityTopologyKey,
 			nodeAffinity,
-			c.OpConfig.PodAntiAffinityPreferredDuringScheduling,
+			preferredDuringScheduling,
 			true,
 		)
-	} else if nodeAffinity != nil {
-		podTemplate.Spec.Affinity = nodeAffinity
 	}
-
-	return podTemplate, nil
+	return nodeAffinity
 }
 
 func (c *Cluster) generateConnectionPoolerDeployment(connectionPooler *ConnectionPoolerObjects) (
@@ -507,10 +563,7 @@ func (c *Cluster) generateConnectionPoolerDeployment(connectionPooler *Connectio
 	// default values, initialize it to an empty structure. It could be done
 	// anywhere, but here is the earliest common entry point between sync and
 	// create code, so init here.
-	connectionPoolerSpec := spec.ConnectionPooler
-	if connectionPoolerSpec == nil {
-		connectionPoolerSpec = &acidv1.ConnectionPooler{}
-	}
+	connectionPoolerSpec := effectiveConnectionPoolerSpec(spec, connectionPooler.Role)
 	podTemplate, err := c.generateConnectionPoolerPodTemplate(connectionPooler.Role)
 
 	numberOfInstances := connectionPoolerSpec.NumberOfInstances
@@ -674,6 +727,82 @@ func (c *Cluster) shouldCreateNodePortForPoolerService(role PostgresRole, spec *
 	default:
 		panic(fmt.Sprintf("Unknown role %v", role))
 	}
+}
+
+func poolerPodReady(pod *v1.Pod) bool {
+	if pod.Status.Phase != v1.PodRunning || pod.DeletionTimestamp != nil {
+		return false
+	}
+	for _, condition := range pod.Status.Conditions {
+		if condition.Type == v1.PodReady && condition.Status == v1.ConditionTrue {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Cluster) recreatePoolerPod(pod *v1.Pod, listOptions metav1.ListOptions) error {
+	failure, err := c.irsaFailureForPod(pod)
+	if err != nil {
+		return err
+	}
+	existing, err := c.listPoolerPods(listOptions)
+	if err != nil {
+		return err
+	}
+	deployment, err := c.KubeClient.Deployments(pod.Namespace).Get(context.TODO(), pod.Labels["connection-pooler"], metav1.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("could not read desired pooler replicas before replacement: %w", err)
+	}
+	desiredReplicas := int32(1)
+	if deployment.Spec.Replicas != nil {
+		desiredReplicas = *deployment.Spec.Replicas
+	}
+	known := make(map[types.UID]bool)
+	otherReady := false
+	for _, previous := range existing {
+		known[previous.UID] = true
+		if previous.UID != pod.UID && poolerPodReady(&previous) {
+			otherReady = true
+		}
+	}
+	if desiredReplicas > 1 && poolerPodReady(pod) && !otherReady {
+		return fmt.Errorf("postponing pooler recreation: another ready pooler must be available before deleting %q", pod.Name)
+	}
+	if err := c.KubeClient.Pods(pod.Namespace).Delete(context.TODO(), pod.Name, c.deleteOptions); err != nil {
+		return err
+	}
+	timeout := 5 * time.Minute
+	if c.OpConfig.PodLabelWaitTimeout != nil {
+		timeout = c.OpConfig.PodLabelWaitTimeout.Duration
+	}
+	var replacement *v1.Pod
+	if err := retryutil.Retry(time.Second, timeout, func() (bool, error) {
+		admitted, err := c.listPoolerPods(listOptions)
+		if err != nil {
+			return false, err
+		}
+		for index := range admitted {
+			candidate := &admitted[index]
+			if !known[candidate.UID] && candidate.DeletionTimestamp == nil {
+				if err := c.verifyRecreatedPodIRSA(candidate, failure.Attempts); err != nil {
+					return false, err
+				}
+				if !poolerPodReady(candidate) {
+					continue
+				}
+				replacement = candidate
+				return true, nil
+			}
+		}
+		return false, nil
+	}); err != nil {
+		return fmt.Errorf("could not observe a new Deployment pod after deleting pooler %q: %w", pod.Name, err)
+	}
+	if replacement == nil {
+		return fmt.Errorf("no ready replacement observed for pooler %q", pod.Name)
+	}
+	return nil
 }
 
 func (c *Cluster) listPoolerPods(listOptions metav1.ListOptions) ([]v1.Pod, error) {
@@ -917,7 +1046,7 @@ func needSyncConnectionPoolerSpecs(oldSpec, newSpec *acidv1.ConnectionPooler, lo
 
 // Check if we need to synchronize connection pooler deployment due to new
 // defaults, that are different from what we see in the DeploymentSpec
-func (c *Cluster) needSyncConnectionPoolerDefaults(Config *Config, spec *acidv1.ConnectionPooler, deployment *appsv1.Deployment) (sync bool, reasons []string) {
+func (c *Cluster) needSyncConnectionPoolerDefaults(Config *Config, spec *acidv1.ConnectionPooler, deployment *appsv1.Deployment, role PostgresRole) (sync bool, reasons []string) {
 
 	reasons = []string{}
 	sync = false
@@ -965,6 +1094,13 @@ func (c *Cluster) needSyncConnectionPoolerDefaults(Config *Config, spec *acidv1.
 
 	if err != nil {
 		return false, reasons
+	}
+
+	// affinity depends on operator configuration (e.g. enable_pod_antiaffinity)
+	// and not on the manifest, so a config change must be detected here
+	if !reflect.DeepEqual(podTemplate.Spec.Affinity, c.connectionPoolerAffinity(role)) {
+		sync = true
+		reasons = append(reasons, "pooler pod affinity is different from the expected one")
 	}
 
 	authTypeFound := false
@@ -1063,6 +1199,10 @@ func (c *Cluster) syncConnectionPooler(oldSpec, newSpec *acidv1.Postgresql, Look
 
 	logPoolerEssentials(c.logger, oldSpec, newSpec)
 
+	oldSchema, oldUser := c.connectionPoolerLookupConfig(&oldSpec.Spec)
+	newSchema, newUser := c.connectionPoolerLookupConfig(&newSpec.Spec)
+	lookupConfigChanged := oldSchema != newSchema || oldUser != newUser
+
 	// Check and perform the sync requirements for each of the roles.
 	for _, role := range [2]PostgresRole{Master, Replica} {
 
@@ -1100,6 +1240,10 @@ func (c *Cluster) syncConnectionPooler(oldSpec, newSpec *acidv1.Postgresql, Look
 		}
 
 		if connectionPoolerNeeded {
+			if lookupConfigChanged {
+				c.ConnectionPooler[role].LookupFunction = false
+			}
+
 			// Try to sync in any case. If we didn't needed connection pooler before,
 			// it means we want to create it. If it was already present, still sync
 			// since it could happen that there is no difference in specs, and all
@@ -1109,22 +1253,7 @@ func (c *Cluster) syncConnectionPooler(oldSpec, newSpec *acidv1.Postgresql, Look
 			// in this case also do not forget to install lookup function
 			// skip installation in standby clusters, since they are read-only
 			if !c.ConnectionPooler[role].LookupFunction && !isStandbyCluster(&newSpec.Spec) {
-				connectionPooler := c.Spec.ConnectionPooler
-				specSchema := ""
-				specUser := ""
-
-				if connectionPooler != nil {
-					specSchema = connectionPooler.Schema
-					specUser = connectionPooler.User
-				}
-
-				schema := util.Coalesce(
-					specSchema,
-					c.OpConfig.ConnectionPooler.Schema)
-
-				user := util.Coalesce(
-					specUser,
-					c.OpConfig.ConnectionPooler.User)
+				schema, user := c.connectionPoolerLookupConfig(&newSpec.Spec)
 
 				if err = LookupFunction(schema, user); err != nil {
 					return NoSync, err
@@ -1237,21 +1366,15 @@ func (c *Cluster) syncConnectionPoolerWorker(oldSpec, newSpec *acidv1.Postgresql
 		var oldConnectionPooler *acidv1.ConnectionPooler
 
 		if oldSpec != nil {
-			oldConnectionPooler = oldSpec.Spec.ConnectionPooler
+			oldConnectionPooler = effectiveConnectionPoolerSpec(&oldSpec.Spec, role)
 		}
 
-		newConnectionPooler := newSpec.Spec.ConnectionPooler
+		newConnectionPooler := effectiveConnectionPoolerSpec(&newSpec.Spec, role)
 		// sync implementation below assumes that both old and new specs are
-		// not nil, but it can happen. To avoid any confusion like updating a
-		// deployment because the specification changed from nil to an empty
-		// struct (that was initialized somewhere before) replace any nil with
-		// an empty spec.
+		// not nil. effectiveConnectionPoolerSpec never returns nil, but
+		// oldConnectionPooler is still nil when there is no old spec at all.
 		if oldConnectionPooler == nil {
 			oldConnectionPooler = &acidv1.ConnectionPooler{}
-		}
-
-		if newConnectionPooler == nil {
-			newConnectionPooler = &acidv1.ConnectionPooler{}
 		}
 
 		var specSync, updateDeployment bool
@@ -1292,7 +1415,7 @@ func (c *Cluster) syncConnectionPoolerWorker(oldSpec, newSpec *acidv1.Postgresql
 			deployment.Spec.Template.Annotations = newPodAnnotations
 		}
 
-		defaultsSync, defaultsReason := c.needSyncConnectionPoolerDefaults(&c.Config, newConnectionPooler, deployment)
+		defaultsSync, defaultsReason := c.needSyncConnectionPoolerDefaults(&c.Config, newConnectionPooler, deployment, role)
 		syncReason = append(syncReason, defaultsReason...)
 
 		if specSync || defaultsSync || updateDeployment {
@@ -1329,22 +1452,27 @@ func (c *Cluster) syncConnectionPoolerWorker(oldSpec, newSpec *acidv1.Postgresql
 	if err != nil {
 		return nil, err
 	}
-	for i, pod := range pods {
-		if c.getRollingUpdateAnnotationFromPod(&pod) == "true" {
-			podName := util.NameFromMeta(pods[i].ObjectMeta)
-			err := retryutil.Retry(1*time.Second, 5*time.Second,
-				func() (bool, error) {
-					err2 := c.KubeClient.Pods(podName.Namespace).Delete(
-						context.TODO(),
-						podName.Name,
-						c.deleteOptions)
-					if err2 != nil {
-						return false, err2
-					}
-					return true, nil
-				})
-			if err != nil {
-				return nil, fmt.Errorf("could not delete pooler pod: %v", err)
+	postgresAdmissionPending := c.irsaAdmissionPending
+	stalePoolerPods, coolingDownPoolerPods, err := c.podsRequiringIRSARotation(pods)
+	if err != nil {
+		return nil, err
+	}
+	c.irsaAdmissionPending = postgresAdmissionPending || len(coolingDownPoolerPods) > 0
+	stalePoolerNames := make(map[string]bool)
+	for _, pod := range stalePoolerPods {
+		stalePoolerNames[pod.Name] = true
+	}
+	coolingDownPoolerNames := make(map[string]bool)
+	for _, pod := range coolingDownPoolerPods {
+		coolingDownPoolerNames[pod.Name] = true
+	}
+	for _, pod := range pods {
+		if coolingDownPoolerNames[pod.Name] {
+			continue
+		}
+		if stalePoolerNames[pod.Name] || c.getRollingUpdateAnnotationFromPod(&pod) == "true" {
+			if err := c.recreatePoolerPod(&pod, listOptions); err != nil {
+				return nil, fmt.Errorf("could not recreate pooler pod for IRSA admission: %w", err)
 			}
 		} else if changed, _ := c.compareAnnotations(pod.Annotations, deployment.Spec.Template.Annotations, nil); changed {
 			metadataReq := map[string]map[string]map[string]*string{"metadata": {}}
@@ -1363,7 +1491,6 @@ func (c *Cluster) syncConnectionPoolerWorker(oldSpec, newSpec *acidv1.Postgresql
 			}
 		}
 	}
-
 	if service, err = c.KubeClient.Services(c.Namespace).Get(context.TODO(), c.connectionPoolerName(role), metav1.GetOptions{}); err == nil {
 		c.ConnectionPooler[role].Service = service
 		desiredSvc := c.generateConnectionPoolerService(c.ConnectionPooler[role])

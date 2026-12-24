@@ -2,9 +2,11 @@ package cluster
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	acidv1 "github.com/zalando/postgres-operator/v2/pkg/apis/acid.zalan.do/v1"
@@ -20,6 +22,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/record"
 )
 
 func newFakeK8sPoolerTestClient() (k8sutil.KubernetesClient, *fake.Clientset) {
@@ -268,6 +271,364 @@ func TestNeedConnectionPooler(t *testing.T) {
 		t.Errorf("%s: Replica Connection pooler is not enabled with flag and full",
 			testName)
 	}
+}
+
+func TestConnectionPoolerAdmittedIRSA(t *testing.T) {
+	for _, tt := range []struct {
+		name           string
+		role           string
+		oldRole        string
+		newRole        string
+		wantRotations  int
+		wantError      bool
+		twoReplicas    bool
+		waitForReady   bool
+		neverReady     bool
+		cooldownMarked bool
+		missingReplica bool
+		replicaPooler  bool
+	}{
+		{name: "role change", role: "configured", oldRole: "old", newRole: "configured", wantRotations: 1},
+		{name: "matching role", role: "configured", oldRole: "configured"},
+		{name: "missing replacement injection", role: "configured", oldRole: "old", wantRotations: 1, wantError: true},
+		{name: "disabled pooler preserves injected role", oldRole: "old"},
+		{name: "two replicas wait for readiness", role: "configured", oldRole: "old", newRole: "configured", twoReplicas: true, waitForReady: true, wantRotations: 2},
+		{name: "unready replacement prevents deleting next replica", role: "configured", oldRole: "old", newRole: "configured", twoReplicas: true, neverReady: true, wantRotations: 1, wantError: true},
+		{name: "marked replicas respect IRSA cooldown", role: "configured", oldRole: "old", twoReplicas: true, cooldownMarked: true},
+		{name: "disabled marked replicas follow normal guarded rotation", oldRole: "old", twoReplicas: true, cooldownMarked: true, wantRotations: 2},
+		{name: "last ready pod of desired two replicas is preserved", role: "configured", oldRole: "old", twoReplicas: true, missingReplica: true, wantError: true},
+		{name: "replica pooler override waits for readiness", role: "configured", oldRole: "old", newRole: "configured", twoReplicas: true, waitForReady: true, replicaPooler: true, wantRotations: 2},
+		{name: "replica pooler override preserves last ready pod", role: "configured", oldRole: "old", twoReplicas: true, missingReplica: true, replicaPooler: true, wantError: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			client, clientSet := newFakeK8sPoolerTestClient()
+			client.ServiceAccountsGetter = clientSet.CoreV1()
+			assert.NoError(t, clientSet.Tracker().Add(&v1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "shared", Namespace: "default", Annotations: map[string]string{
+				constants.IRSAAnnotation: tt.oldRole,
+			}}}))
+			c := New(Config{OpConfig: config.Config{
+				PodManagementPolicy: "ordered_ready", PodServiceAccountName: "shared", IRSARoleARN: tt.role,
+				ConnectionPooler: config.ConnectionPooler{
+					Image: "pooler-image", NumberOfInstances: k8sutil.Int32ToPointer(1),
+					ConnectionPoolerDefaultCPURequest: "100m", ConnectionPoolerDefaultCPULimit: "100m",
+					ConnectionPoolerDefaultMemoryRequest: "100Mi", ConnectionPoolerDefaultMemoryLimit: "100Mi",
+				},
+				Resources: config.Resources{
+					ClusterLabels: map[string]string{"application": "spilo"}, ClusterNameLabel: "cluster-name", PodRoleLabel: "spilo-role",
+					DefaultCPURequest: "300m", DefaultCPULimit: "300m", DefaultMemoryRequest: "300Mi", DefaultMemoryLimit: "300Mi",
+					PodDeletionWaitTimeout: &metav1.Duration{Duration: time.Second}, PodLabelWaitTimeout: &metav1.Duration{Duration: time.Second},
+				},
+			}}, client, acidv1.Postgresql{ObjectMeta: metav1.ObjectMeta{Name: "acid-pooler", Namespace: "default"},
+				Spec: acidv1.PostgresSpec{Volume: acidv1.Volume{Size: "1Gi"}}}, logger, record.NewFakeRecorder(20))
+			poolerRole := Master
+			if tt.replicaPooler {
+				poolerRole = Replica
+			}
+			c.ConnectionPooler = map[PostgresRole]*ConnectionPoolerObjects{poolerRole: {
+				Name: c.connectionPoolerName(poolerRole), Namespace: "default", Role: poolerRole,
+			}}
+			if tt.twoReplicas {
+				if tt.replicaPooler {
+					c.Spec.ReplicaConnectionPooler = &acidv1.ReplicaConnectionPooler{NumberOfInstances: k8sutil.Int32ToPointer(2)}
+				} else {
+					c.OpConfig.ConnectionPooler.NumberOfInstances = k8sutil.Int32ToPointer(2)
+				}
+			}
+			if tt.waitForReady {
+				c.OpConfig.PodLabelWaitTimeout = &metav1.Duration{Duration: 3 * time.Second}
+			}
+			deployment, err := c.generateConnectionPoolerDeployment(c.ConnectionPooler[poolerRole])
+			assert.NoError(t, err)
+			assert.NoError(t, clientSet.Tracker().Add(deployment))
+			oldPod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pooler-0", Namespace: "default", UID: "old-uid", Labels: deployment.Spec.Template.Labels}, Spec: *deployment.Spec.Template.Spec.DeepCopy()}
+			setTestPodIRSA(oldPod, tt.oldRole)
+			oldPod.Status = v1.PodStatus{Phase: v1.PodRunning, Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}}}
+			if tt.cooldownMarked {
+				value, err := json.Marshal(irsaAdmissionFailure{Attempts: 1, RetryAfter: time.Now().Add(time.Hour)})
+				assert.NoError(t, err)
+				oldPod.Annotations = map[string]string{rollingUpdatePodAnnotationKey: "true", irsaAdmissionFailureAnnotation: string(value)}
+			}
+			assert.NoError(t, clientSet.Tracker().Add(oldPod))
+			if tt.twoReplicas && !tt.missingReplica {
+				second := oldPod.DeepCopy()
+				second.Name = "second-pooler"
+				second.UID = "second-old-uid"
+				assert.NoError(t, clientSet.Tracker().Add(second))
+			}
+			newPod := oldPod.DeepCopy()
+			newPod.Annotations = deployment.Spec.Template.Annotations
+			newPod.Name = "pooler-replacement-new-name"
+			newPod.UID = "new-uid"
+			newPod.Status = v1.PodStatus{Phase: v1.PodRunning, Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}}}
+			if tt.waitForReady || tt.neverReady {
+				newPod.Status.Conditions[0].Status = v1.ConditionFalse
+			}
+			setTestPodIRSA(newPod, tt.newRole)
+			rotations := 0
+			observations := make(map[string]int)
+			if tt.waitForReady {
+				clientSet.PrependReactor("list", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+					for _, name := range []string{newPod.Name, "second-pooler-replacement"} {
+						object, err := clientSet.Tracker().Get(v1.SchemeGroupVersion.WithResource("pods"), "default", name)
+						if err != nil {
+							continue
+						}
+						observations[name]++
+						if observations[name] >= 2 {
+							ready := object.(*v1.Pod)
+							ready.Status.Conditions[0].Status = v1.ConditionTrue
+							assert.NoError(t, clientSet.Tracker().Update(v1.SchemeGroupVersion.WithResource("pods"), ready, "default"))
+						}
+					}
+					return false, nil, nil
+				})
+			}
+			clientSet.PrependReactor("delete", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				rotations++
+				if tt.twoReplicas && rotations > 1 {
+					object, err := clientSet.Tracker().Get(v1.SchemeGroupVersion.WithResource("pods"), "default", newPod.Name)
+					assert.NoError(t, err)
+					assert.Equal(t, v1.ConditionTrue, object.(*v1.Pod).Status.Conditions[0].Status, "replacement must be ready before deleting the next replica")
+				}
+				deletedName := action.(k8stesting.DeleteAction).GetName()
+				if err := clientSet.Tracker().Delete(v1.SchemeGroupVersion.WithResource("pods"), "default", deletedName); err != nil {
+					return true, nil, err
+				}
+				replacement := newPod.DeepCopy()
+				if deletedName != oldPod.Name {
+					replacement.Name = "second-pooler-replacement"
+					replacement.UID = "second-new-uid"
+				}
+				if err := clientSet.Tracker().Add(replacement); err != nil {
+					return true, nil, err
+				}
+				return true, nil, nil
+			})
+			assert.NoError(t, c.syncPodServiceAccount())
+			for attempt := 0; attempt < 3; attempt++ {
+				_, err := c.syncConnectionPoolerWorker(nil, c.Postgresql.DeepCopy(), poolerRole)
+				if tt.wantError && (attempt == 0 || tt.neverReady || tt.missingReplica) {
+					assert.ErrorContains(t, err, "IRSA")
+				} else {
+					assert.NoError(t, err)
+				}
+			}
+			assert.Equal(t, tt.wantRotations, rotations)
+			if tt.wantRotations > 0 {
+				admitted, err := clientSet.CoreV1().Pods("default").Get(context.TODO(), newPod.Name, metav1.GetOptions{})
+				assert.NoError(t, err)
+				assert.NotEqual(t, oldPod.Name, admitted.Name)
+				assert.Empty(t, c.podSubscribers, "Deployment replacement must not wait on the deleted pod name")
+			}
+		})
+	}
+}
+
+func TestEffectiveConnectionPoolerSpec(t *testing.T) {
+	masterCPU := "100m"
+	replicaCPU := "200m"
+	masterResources := &acidv1.Resources{
+		ResourceRequests: acidv1.ResourceDescription{CPU: &masterCPU},
+	}
+	replicaResources := &acidv1.Resources{
+		ResourceRequests: acidv1.ResourceDescription{CPU: &replicaCPU},
+	}
+
+	master := &acidv1.ConnectionPooler{
+		NumberOfInstances: k8sutil.Int32ToPointer(2),
+		Schema:            "pooler",
+		User:              "pooler",
+		Mode:              "transaction",
+		DockerImage:       "master-image",
+		MaxDBConnections:  k8sutil.Int32ToPointer(60),
+		Resources:         masterResources,
+	}
+
+	tests := []struct {
+		subTest  string
+		spec     acidv1.PostgresSpec
+		role     PostgresRole
+		expected *acidv1.ConnectionPooler
+	}{
+		{
+			subTest:  "no pooler section at all still yields a non-nil spec",
+			spec:     acidv1.PostgresSpec{},
+			role:     Master,
+			expected: &acidv1.ConnectionPooler{},
+		},
+		{
+			subTest: "master ignores replicaConnectionPooler entirely",
+			spec: acidv1.PostgresSpec{
+				ConnectionPooler: master,
+				ReplicaConnectionPooler: &acidv1.ReplicaConnectionPooler{
+					NumberOfInstances: k8sutil.Int32ToPointer(5),
+					Mode:              "session",
+				},
+			},
+			role:     Master,
+			expected: master,
+		},
+		{
+			subTest: "replica without an override matches connectionPooler",
+			spec: acidv1.PostgresSpec{
+				ConnectionPooler: master,
+			},
+			role:     Replica,
+			expected: master,
+		},
+		{
+			subTest: "replica inherits the fields it does not override",
+			spec: acidv1.PostgresSpec{
+				ConnectionPooler: master,
+				ReplicaConnectionPooler: &acidv1.ReplicaConnectionPooler{
+					NumberOfInstances: k8sutil.Int32ToPointer(5),
+				},
+			},
+			role: Replica,
+			expected: &acidv1.ConnectionPooler{
+				NumberOfInstances: k8sutil.Int32ToPointer(5),
+				Schema:            "pooler",
+				User:              "pooler",
+				Mode:              "transaction",
+				DockerImage:       "master-image",
+				MaxDBConnections:  k8sutil.Int32ToPointer(60),
+				Resources:         masterResources,
+			},
+		},
+		{
+			subTest: "replica overrides every field it carries, user and schema still inherited",
+			spec: acidv1.PostgresSpec{
+				ConnectionPooler: master,
+				ReplicaConnectionPooler: &acidv1.ReplicaConnectionPooler{
+					NumberOfInstances: k8sutil.Int32ToPointer(5),
+					Mode:              "session",
+					DockerImage:       "replica-image",
+					MaxDBConnections:  k8sutil.Int32ToPointer(10),
+					Resources:         replicaResources,
+				},
+			},
+			role: Replica,
+			expected: &acidv1.ConnectionPooler{
+				NumberOfInstances: k8sutil.Int32ToPointer(5),
+				Schema:            "pooler",
+				User:              "pooler",
+				Mode:              "session",
+				DockerImage:       "replica-image",
+				MaxDBConnections:  k8sutil.Int32ToPointer(10),
+				Resources:         replicaResources,
+			},
+		},
+		{
+			subTest: "replicaConnectionPooler alone, with no connectionPooler section",
+			spec: acidv1.PostgresSpec{
+				ReplicaConnectionPooler: &acidv1.ReplicaConnectionPooler{
+					NumberOfInstances: k8sutil.Int32ToPointer(5),
+				},
+			},
+			role: Replica,
+			expected: &acidv1.ConnectionPooler{
+				NumberOfInstances: k8sutil.Int32ToPointer(5),
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		spec := tt.spec
+		assert.Equal(t, tt.expected, effectiveConnectionPoolerSpec(&spec, tt.role), tt.subTest)
+	}
+}
+
+func TestReplicaConnectionPoolerSyncOnOverrideChange(t *testing.T) {
+	testName := "changing replicaConnectionPooler rolls the replica pooler only"
+	namespace := "default"
+
+	clientSet := fake.NewSimpleClientset()
+	acidClientSet := fakeacidv1.NewSimpleClientset()
+	client := k8sutil.KubernetesClient{
+		StatefulSetsGetter: clientSet.AppsV1(),
+		ServicesGetter:     clientSet.CoreV1(),
+		PodsGetter:         clientSet.CoreV1(),
+		DeploymentsGetter:  clientSet.AppsV1(),
+		PostgresqlsGetter:  acidClientSet.AcidV1(),
+		SecretsGetter:      clientSet.CoreV1(),
+	}
+
+	poolerSpec := func(replicaInstances int32) acidv1.PostgresSpec {
+		return acidv1.PostgresSpec{
+			Volume:                        acidv1.Volume{Size: "1Gi"},
+			EnableConnectionPooler:        boolToPointer(true),
+			EnableReplicaConnectionPooler: boolToPointer(true),
+			ConnectionPooler: &acidv1.ConnectionPooler{
+				NumberOfInstances: k8sutil.Int32ToPointer(2),
+			},
+			ReplicaConnectionPooler: &acidv1.ReplicaConnectionPooler{
+				NumberOfInstances: k8sutil.Int32ToPointer(replicaInstances),
+			},
+		}
+	}
+
+	pg := acidv1.Postgresql{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "acid-fake-cluster",
+			Namespace: namespace,
+		},
+		Spec: poolerSpec(2),
+	}
+
+	var cluster = New(
+		Config{
+			OpConfig: config.Config{
+				ConnectionPooler: config.ConnectionPooler{
+					ConnectionPoolerDefaultCPURequest:    "100m",
+					ConnectionPoolerDefaultCPULimit:      "100m",
+					ConnectionPoolerDefaultMemoryRequest: "100Mi",
+					ConnectionPoolerDefaultMemoryLimit:   "100Mi",
+					NumberOfInstances:                    k8sutil.Int32ToPointer(1),
+				},
+				PodManagementPolicy: "ordered_ready",
+				Resources: config.Resources{
+					ClusterLabels:        map[string]string{"application": "spilo"},
+					ClusterNameLabel:     "cluster-name",
+					DefaultCPURequest:    "300m",
+					DefaultCPULimit:      "300m",
+					DefaultMemoryRequest: "300Mi",
+					DefaultMemoryLimit:   "300Mi",
+					PodRoleLabel:         "spilo-role",
+				},
+			},
+		}, client, pg, logger, eventRecorder)
+
+	cluster.Name = "acid-fake-cluster"
+	cluster.Namespace = namespace
+
+	_, err := cluster.createService(Master)
+	assert.NoError(t, err)
+	_, err = cluster.createStatefulSet()
+	assert.NoError(t, err)
+
+	_, err = cluster.createConnectionPooler(mockInstallLookupFunction)
+	assert.NoError(t, err)
+
+	assert.Equal(t, int32(2), *cluster.ConnectionPooler[Master].Deployment.Spec.Replicas,
+		testName+": master pooler starts with the connectionPooler instance count")
+	assert.Equal(t, int32(2), *cluster.ConnectionPooler[Replica].Deployment.Spec.Replicas,
+		testName+": replica pooler starts with the replicaConnectionPooler instance count")
+
+	// only replicaConnectionPooler changes between the two specs
+	oldSpec := &acidv1.Postgresql{Spec: poolerSpec(2)}
+	newSpec := &acidv1.Postgresql{Spec: poolerSpec(4)}
+	cluster.Spec = newSpec.Spec
+
+	_, err = cluster.syncConnectionPooler(oldSpec, newSpec, mockInstallLookupFunction)
+	assert.NoError(t, err)
+
+	// if the sync comparison is not role-aware it sees no change here, the
+	// deployment is never regenerated and the replica pooler silently keeps
+	// running the old instance count
+	assert.Equal(t, int32(4), *cluster.ConnectionPooler[Replica].Deployment.Spec.Replicas,
+		testName+": replica pooler must pick up the new replicaConnectionPooler instance count")
+	assert.Equal(t, int32(2), *cluster.ConnectionPooler[Master].Deployment.Spec.Replicas,
+		testName+": master pooler must be unaffected by a replicaConnectionPooler change")
 }
 
 func TestConnectionPoolerCreateDeletion(t *testing.T) {
@@ -665,6 +1026,115 @@ func TestConnectionPoolerSync(t *testing.T) {
 			t.Errorf("%s [%s]: Could not synchronize, %+v",
 				testName, tt.subTest, err)
 		}
+	}
+}
+
+func TestConnectionPoolerLookupReinstallOnSchemaOrUserChange(t *testing.T) {
+	tests := []struct {
+		subTest string
+		update  func(*acidv1.ConnectionPooler)
+	}{
+		{
+			subTest: "schema changes",
+			update: func(pooler *acidv1.ConnectionPooler) {
+				pooler.Schema = "new_pooler_schema"
+			},
+		},
+		{
+			subTest: "user changes",
+			update: func(pooler *acidv1.ConnectionPooler) {
+				pooler.User = "new_pooler_user"
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.subTest, func(t *testing.T) {
+			clientSet := fake.NewSimpleClientset()
+			acidClientSet := fakeacidv1.NewSimpleClientset()
+			namespace := "default"
+
+			client := k8sutil.KubernetesClient{
+				StatefulSetsGetter: clientSet.AppsV1(),
+				ServicesGetter:     clientSet.CoreV1(),
+				PodsGetter:         clientSet.CoreV1(),
+				DeploymentsGetter:  clientSet.AppsV1(),
+				PostgresqlsGetter:  acidClientSet.AcidV1(),
+				SecretsGetter:      clientSet.CoreV1(),
+			}
+
+			pg := acidv1.Postgresql{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "acid-fake-cluster",
+					Namespace: namespace,
+				},
+				Spec: acidv1.PostgresSpec{
+					EnableConnectionPooler: boolToPointer(true),
+					ConnectionPooler: &acidv1.ConnectionPooler{
+						Schema: "pooler_schema",
+						User:   "pooler_user",
+					},
+					Volume: acidv1.Volume{
+						Size: "1Gi",
+					},
+				},
+			}
+
+			cluster := New(
+				Config{
+					OpConfig: config.Config{
+						ConnectionPooler: config.ConnectionPooler{
+							ConnectionPoolerDefaultCPURequest:    "100m",
+							ConnectionPoolerDefaultCPULimit:      "100m",
+							ConnectionPoolerDefaultMemoryRequest: "100Mi",
+							ConnectionPoolerDefaultMemoryLimit:   "100Mi",
+							NumberOfInstances:                    k8sutil.Int32ToPointer(1),
+						},
+						PodManagementPolicy: "ordered_ready",
+						Resources: config.Resources{
+							ClusterLabels:        map[string]string{"application": "spilo"},
+							ClusterNameLabel:     "cluster-name",
+							DefaultCPURequest:    "300m",
+							DefaultCPULimit:      "300m",
+							DefaultMemoryRequest: "300Mi",
+							DefaultMemoryLimit:   "300Mi",
+							PodRoleLabel:         "spilo-role",
+						},
+					},
+				}, client, pg, logger, eventRecorder)
+
+			cluster.Name = "acid-fake-cluster"
+			cluster.Namespace = namespace
+
+			_, err := cluster.createService(Master)
+			assert.NoError(t, err)
+			_, err = cluster.createStatefulSet()
+			assert.NoError(t, err)
+
+			lookupCalls := make([][2]string, 0)
+			installLookupFunction := func(schema string, user string) error {
+				lookupCalls = append(lookupCalls, [2]string{schema, user})
+				return nil
+			}
+
+			_, err = cluster.createConnectionPooler(installLookupFunction)
+			assert.NoError(t, err)
+			assert.Equal(t, [][2]string{{"pooler_schema", "pooler_user"}}, lookupCalls)
+
+			oldSpec := pg.DeepCopy()
+			newSpec := pg.DeepCopy()
+			tt.update(newSpec.Spec.ConnectionPooler)
+			cluster.Spec = newSpec.Spec
+			cluster.Postgresql.Spec = newSpec.Spec
+
+			_, err = cluster.syncConnectionPooler(oldSpec, newSpec, installLookupFunction)
+			assert.NoError(t, err)
+			assert.Len(t, lookupCalls, 2)
+			if len(lookupCalls) == 2 {
+				assert.Equal(t, newSpec.Spec.ConnectionPooler.Schema, lookupCalls[1][0])
+				assert.Equal(t, newSpec.Spec.ConnectionPooler.User, lookupCalls[1][1])
+			}
+		})
 	}
 }
 
@@ -1332,6 +1802,164 @@ func TestConnectionPoolerServiceType(t *testing.T) {
 					testName, tt.subTest, role, svc.Spec.Type, expected)
 			}
 		}
+	}
+}
+
+func TestNeedSyncConnectionPoolerAffinity(t *testing.T) {
+	newCluster := func(antiAffinity bool) *Cluster {
+		cl := New(
+			Config{
+				OpConfig: config.Config{
+					ProtectedRoles: []string{"admin"},
+					Auth: config.Auth{
+						SuperUsername:       superUserName,
+						ReplicationUsername: replicationUserName,
+					},
+					EnablePodAntiAffinity:      antiAffinity,
+					PodAntiAffinityTopologyKey: "kubernetes.io/hostname",
+					ConnectionPooler: config.ConnectionPooler{
+						ConnectionPoolerDefaultCPURequest:    "100m",
+						ConnectionPoolerDefaultCPULimit:      "100m",
+						ConnectionPoolerDefaultMemoryRequest: "100Mi",
+						ConnectionPoolerDefaultMemoryLimit:   "100Mi",
+						NumberOfInstances:                    k8sutil.Int32ToPointer(2),
+					},
+				},
+			}, k8sutil.KubernetesClient{}, acidv1.Postgresql{}, logger, eventRecorder)
+		cl.Statefulset = &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "test-sts"}}
+		cl.Spec = acidv1.PostgresSpec{ConnectionPooler: &acidv1.ConnectionPooler{}}
+		return cl
+	}
+
+	for _, role := range [2]PostgresRole{Master, Replica} {
+		// deployment as created while pod anti affinity was enabled
+		oldCluster := newCluster(true)
+		deployment, err := oldCluster.generateConnectionPoolerDeployment(
+			&ConnectionPoolerObjects{Role: role})
+		assert.NoError(t, err)
+		assert.NotNil(t, deployment.Spec.Template.Spec.Affinity)
+
+		// unchanged configuration must not trigger a sync because of affinity
+		sync, reasons := oldCluster.needSyncConnectionPoolerDefaults(
+			&oldCluster.Config, &acidv1.ConnectionPooler{}, deployment, role)
+		for _, reason := range reasons {
+			assert.NotContains(t, reason, "affinity", "role %s, sync=%v", role, sync)
+		}
+
+		// enable_pod_antiaffinity switched off: deployment must be synced
+		newCl := newCluster(false)
+		sync, reasons = newCl.needSyncConnectionPoolerDefaults(
+			&newCl.Config, &acidv1.ConnectionPooler{}, deployment, role)
+		assert.True(t, sync, "role %s: sync expected after disabling pod anti affinity", role)
+		assert.Contains(t, strings.Join(reasons, ";"), "affinity", "role %s", role)
+	}
+}
+
+func TestNodeAffinityOrderAndPoolerSync(t *testing.T) {
+	cl := New(
+		Config{
+			OpConfig: config.Config{
+				ProtectedRoles: []string{"admin"},
+				Auth: config.Auth{
+					SuperUsername:       superUserName,
+					ReplicationUsername: replicationUserName,
+				},
+				Resources: config.Resources{
+					NodeReadinessLabel: map[string]string{
+						"lbl-a": "1", "lbl-b": "2", "lbl-c": "3", "lbl-d": "4", "lbl-e": "5",
+					},
+				},
+				ConnectionPooler: config.ConnectionPooler{
+					ConnectionPoolerDefaultCPURequest:    "100m",
+					ConnectionPoolerDefaultCPULimit:      "100m",
+					ConnectionPoolerDefaultMemoryRequest: "100Mi",
+					ConnectionPoolerDefaultMemoryLimit:   "100Mi",
+					NumberOfInstances:                    k8sutil.Int32ToPointer(2),
+				},
+			},
+		}, k8sutil.KubernetesClient{}, acidv1.Postgresql{}, logger, eventRecorder)
+	cl.Statefulset = &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "test-sts"}}
+	cl.Spec = acidv1.PostgresSpec{ConnectionPooler: &acidv1.ConnectionPooler{}}
+
+	first := cl.nodeAffinity(cl.OpConfig.NodeReadinessLabel, nil)
+	for i := 0; i < 50; i++ {
+		assert.Equal(t, first, cl.nodeAffinity(cl.OpConfig.NodeReadinessLabel, nil))
+	}
+
+	for _, role := range [2]PostgresRole{Master, Replica} {
+		deployment, err := cl.generateConnectionPoolerDeployment(&ConnectionPoolerObjects{Role: role})
+		assert.NoError(t, err)
+		sync, reasons := cl.needSyncConnectionPoolerDefaults(
+			&cl.Config, &acidv1.ConnectionPooler{}, deployment, role)
+		assert.False(t, sync, "role %s: unexpected sync: %v", role, reasons)
+	}
+}
+
+func TestConnectionPoolerPodAntiAffinity(t *testing.T) {
+	tests := []struct {
+		subTest          string
+		clusterPreferred bool
+		poolerPreferred  *bool
+		wantPreferred    bool
+	}{
+		{
+			subTest:          "follows the cluster setting when unset",
+			clusterPreferred: true,
+			wantPreferred:    true,
+		},
+		{
+			subTest:          "required for the cluster when unset",
+			clusterPreferred: false,
+			wantPreferred:    false,
+		},
+		{
+			subTest:          "preferred for the pooler only",
+			clusterPreferred: false,
+			poolerPreferred:  boolToPointer(true),
+			wantPreferred:    true,
+		},
+		{
+			subTest:          "required for the pooler only",
+			clusterPreferred: true,
+			poolerPreferred:  boolToPointer(false),
+			wantPreferred:    false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.subTest, func(t *testing.T) {
+			cluster := New(
+				Config{
+					OpConfig: config.Config{
+						ProtectedRoles: []string{"admin"},
+						Auth: config.Auth{
+							SuperUsername:       superUserName,
+							ReplicationUsername: replicationUserName,
+						},
+						EnablePodAntiAffinity:                    true,
+						PodAntiAffinityTopologyKey:               "topology.kubernetes.io/zone",
+						PodAntiAffinityPreferredDuringScheduling: tt.clusterPreferred,
+						ConnectionPooler: config.ConnectionPooler{
+							MaxDBConnections:                         k8sutil.Int32ToPointer(60),
+							PodAntiAffinityPreferredDuringScheduling: tt.poolerPreferred,
+						},
+					},
+				}, k8sutil.KubernetesClient{}, acidv1.Postgresql{}, logger, eventRecorder)
+			cluster.Spec = acidv1.PostgresSpec{
+				ConnectionPooler: &acidv1.ConnectionPooler{},
+			}
+
+			podTemplate, err := cluster.generateConnectionPoolerPodTemplate(Master)
+			assert.NoError(t, err)
+			antiAffinity := podTemplate.Spec.Affinity.PodAntiAffinity
+			if tt.wantPreferred {
+				assert.NotEmpty(t, antiAffinity.PreferredDuringSchedulingIgnoredDuringExecution)
+				assert.Empty(t, antiAffinity.RequiredDuringSchedulingIgnoredDuringExecution)
+			} else {
+				assert.Empty(t, antiAffinity.PreferredDuringSchedulingIgnoredDuringExecution)
+				assert.NotEmpty(t, antiAffinity.RequiredDuringSchedulingIgnoredDuringExecution)
+			}
+		})
 	}
 }
 

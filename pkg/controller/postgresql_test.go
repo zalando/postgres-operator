@@ -1,14 +1,25 @@
 package controller
 
 import (
+	"bytes"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
 	"reflect"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	acidv1 "github.com/zalando/postgres-operator/v2/pkg/apis/acid.zalan.do/v1"
 	"github.com/zalando/postgres-operator/v2/pkg/spec"
+	"github.com/zalando/postgres-operator/v2/pkg/util"
+	"github.com/zalando/postgres-operator/v2/pkg/util/ringlog"
+	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	kyaml "k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/client-go/tools/cache"
 )
 
@@ -23,6 +34,52 @@ func newPostgresqlTestController() *Controller {
 }
 
 var postgresqlTestController = newPostgresqlTestController()
+
+func TestManifestServiceAccountUpdateRBAC(t *testing.T) {
+	for _, name := range []string{"operator-service-account-rbac.yaml", "operator-service-account-rbac-openshift.yaml"} {
+		t.Run(name, func(t *testing.T) {
+			data, err := os.ReadFile(filepath.Join("..", "..", "manifests", name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			decoder := kyaml.NewYAMLOrJSONDecoder(bytes.NewReader(data), 4096)
+			required := map[string]string{"serviceaccounts": "update"}
+			found := make(map[string]bool)
+			for {
+				var role struct {
+					Kind  string
+					Rules []rbacv1.PolicyRule
+				}
+				if err := decoder.Decode(&role); err == io.EOF {
+					break
+				} else if err != nil {
+					t.Fatal(err)
+				}
+				if role.Kind != "ClusterRole" && role.Kind != "Role" {
+					continue
+				}
+				for _, rule := range role.Rules {
+					for _, resource := range rule.Resources {
+						verbRequired, needed := required[resource]
+						if !needed {
+							continue
+						}
+						for _, verb := range rule.Verbs {
+							if verb == verbRequired {
+								found[resource] = true
+							}
+						}
+					}
+				}
+			}
+			for resource, verb := range required {
+				if !found[resource] {
+					t.Fatalf("operator RBAC must allow %s on %s for IRSA reconciliation", verb, resource)
+				}
+			}
+		})
+	}
+}
 
 func TestControllerOwnershipOnPostgresql(t *testing.T) {
 	tests := []struct {
@@ -168,6 +225,167 @@ func newPostgresqlTestControllerWithQueues() *Controller {
 	return c
 }
 
+type startupTestPodInformer struct {
+	cache.SharedIndexInformer
+	started chan struct{}
+	synced  atomic.Bool
+}
+
+func (i *startupTestPodInformer) Run(stopCh <-chan struct{}) {
+	close(i.started)
+	<-stopCh
+}
+
+func (i *startupTestPodInformer) HasSynced() bool {
+	return i.synced.Load()
+}
+
+func TestInitialClusterWorkersWaitForPodInformerSync(t *testing.T) {
+	c := newPostgresqlTestControllerWithQueues()
+	c.workerLogs = make(map[uint32]ringlog.RingLogger)
+	informer := &startupTestPodInformer{started: make(chan struct{})}
+	c.podInformer = informer
+
+	for i := 0; i < 2; i++ {
+		pg := &acidv1.Postgresql{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      fmt.Sprintf("acid-test-%d", i),
+				Namespace: "default",
+				UID:       types.UID(fmt.Sprintf("uid-%d", i)),
+			},
+		}
+		event := ClusterEvent{EventType: EventDelete, UID: pg.UID, OldSpec: pg}
+		if err := c.clusterEventStores[0].Add(event); err != nil {
+			t.Fatal(err)
+		}
+		if err := (*c.clusterEventQueues[0]).Add(event); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	stopCh := make(chan struct{})
+	var wg sync.WaitGroup
+	started := make(chan bool, 1)
+	go func() {
+		started <- c.startPodInformerAndWorkers(stopCh, &wg)
+	}()
+	defer func() {
+		close(stopCh)
+		wg.Wait()
+	}()
+
+	select {
+	case <-informer.started:
+	case <-time.After(time.Second):
+		t.Fatal("pod informer did not start")
+	}
+	if got := len(c.clusterEventStores[0].List()); got != 2 {
+		t.Fatalf("cluster events were processed before the pod informer synced: %d remain", got)
+	}
+
+	informer.synced.Store(true)
+	select {
+	case ok := <-started:
+		if !ok {
+			t.Fatal("pod informer synchronization was not completed")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("startup did not continue after the pod informer synced")
+	}
+
+	deadline := time.Now().Add(time.Second)
+	for len(c.clusterEventStores[0].List()) != 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if got := len(c.clusterEventStores[0].List()); got != 0 {
+		t.Fatalf("worker did not process both queued cluster events after informer sync: %d remain", got)
+	}
+}
+
+func TestSyncedManifestUIDMustMatchEvent(t *testing.T) {
+	eventUID := types.UID("event-cluster")
+	latest := testPostgresqlOwnedBy("postgresql-test")
+	latest.UID = types.UID("recreated-cluster")
+
+	if manifestUIDMatchesEvent(latest, eventUID) {
+		t.Fatal("manifestUIDMatchesEvent should reject a recreated cluster")
+	}
+}
+
+func TestDeletionTimestampFromSpecsUsesLatestManifest(t *testing.T) {
+	deletedAt := metav1.NewTime(time.Now())
+	cached := testPostgresqlOwnedBy("postgresql-test")
+	latest := cached.DeepCopy()
+	latest.DeletionTimestamp = &deletedAt
+
+	got := deletionTimestampFromSpecs(*cached, *latest)
+	if got == nil || !got.Equal(&deletedAt) {
+		t.Fatalf("deletionTimestampFromSpecs() = %v, want %v", got, deletedAt)
+	}
+}
+
+func TestDeletionTimestampFromSpecsIgnoresOldClusterUID(t *testing.T) {
+	deletedAt := metav1.NewTime(time.Now())
+	cached := testPostgresqlOwnedBy("postgresql-test")
+	cached.UID = types.UID("old-cluster")
+	cached.DeletionTimestamp = &deletedAt
+
+	latest := testPostgresqlOwnedBy("postgresql-test")
+	latest.UID = types.UID("new-cluster")
+
+	got := deletionTimestampFromSpecs(*cached, *latest)
+	if got != nil {
+		t.Fatalf("deletionTimestampFromSpecs() reused timestamp across UID change: %v", got)
+	}
+}
+
+func TestPeriodicRepairQueuesClusterKeyOnly(t *testing.T) {
+	c := newPostgresqlTestControllerWithQueues()
+	pg := testPostgresqlOwnedBy("postgresql-test")
+
+	c.queueClusterEvent(nil, pg, EventRepair)
+
+	events := c.clusterEventStores[0].List()
+	if len(events) != 1 {
+		t.Fatalf("repair should queue exactly one event, queued %d", len(events))
+	}
+	event, ok := events[0].(ClusterEvent)
+	if !ok {
+		t.Fatalf("queued object is not a ClusterEvent: %T", events[0])
+	}
+	if event.NewSpec != nil || event.OldSpec != nil {
+		t.Errorf("periodic repair should not cache manifests, got old=%+v new=%+v", event.OldSpec, event.NewSpec)
+	}
+	if event.ClusterName != util.NameFromMeta(pg.ObjectMeta) {
+		t.Errorf("repair cluster name = %+v, want %+v", event.ClusterName, util.NameFromMeta(pg.ObjectMeta))
+	}
+}
+
+func TestPeriodicSyncQueuesClusterKeyOnly(t *testing.T) {
+	c := newPostgresqlTestControllerWithQueues()
+	pg := testPostgresqlOwnedBy("postgresql-test")
+
+	c.queueClusterEvent(nil, pg, EventSync)
+
+	events := c.clusterEventStores[0].List()
+	if len(events) != 1 {
+		t.Fatalf("sync should queue exactly one event, queued %d", len(events))
+	}
+	event, ok := events[0].(ClusterEvent)
+	if !ok {
+		t.Fatalf("queued object is not a ClusterEvent: %T", events[0])
+	}
+	if event.NewSpec != nil {
+		t.Errorf("periodic sync should not cache the manifest, got %+v", event.NewSpec)
+	}
+	if event.OldSpec != nil {
+		t.Errorf("periodic sync should not cache an old manifest, got %+v", event.OldSpec)
+	}
+	if event.ClusterName != util.NameFromMeta(pg.ObjectMeta) {
+		t.Errorf("sync cluster name = %+v, want %+v", event.ClusterName, util.NameFromMeta(pg.ObjectMeta))
+	}
+}
+
 func testPostgresqlOwnedBy(controller string) *acidv1.Postgresql {
 	return &acidv1.Postgresql{
 		ObjectMeta: metav1.ObjectMeta{
@@ -237,8 +455,11 @@ func TestPostgresqlUpdateQueuesSyncWhenClusterIsAdopted(t *testing.T) {
 	if event.OldSpec != nil {
 		t.Errorf("there is no trustworthy old spec on adoption, got %+v", event.OldSpec)
 	}
-	if event.NewSpec == nil || event.NewSpec.Name != "acid-test" {
-		t.Errorf("the new spec should be the adopted cluster, got %+v", event.NewSpec)
+	if event.NewSpec != nil {
+		t.Errorf("adoption sync should not cache the manifest, got %+v", event.NewSpec)
+	}
+	if event.ClusterName != util.NameFromMeta(testPostgresqlOwnedBy("postgresql-test").ObjectMeta) {
+		t.Errorf("adoption sync should carry the cluster key, got %+v", event.ClusterName)
 	}
 }
 
