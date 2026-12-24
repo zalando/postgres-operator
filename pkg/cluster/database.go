@@ -270,6 +270,10 @@ func (c *Cluster) readPgUsersFromDatabase(userNames []string) (users spec.PgUser
 		users[rolname] = spec.PgUser{Name: rolname, Password: rolpassword, Flags: flags, MemberOf: memberof, Parameters: parameters, Deleted: roldeleted}
 	}
 
+	if err = rows.Err(); err != nil {
+		return nil, fmt.Errorf("error when iterating user rows: %v", err)
+	}
+
 	return users, nil
 }
 
@@ -462,6 +466,10 @@ func (c *Cluster) getSchemas() (schemas []string, err error) {
 		dbschemas = append(dbschemas, dbschema)
 	}
 
+	if err = rows.Err(); err != nil {
+		return nil, fmt.Errorf("error when iterating schema rows: %v", err)
+	}
+
 	return dbschemas, err
 }
 
@@ -610,6 +618,10 @@ func (c *Cluster) getExtensions() (dbExtensions map[string]string, err error) {
 		dbExtensions[extension] = schema
 	}
 
+	if err = rows.Err(); err != nil {
+		return nil, fmt.Errorf("error when iterating extension rows: %v", err)
+	}
+
 	return dbExtensions, err
 }
 
@@ -670,6 +682,10 @@ func (c *Cluster) getPublications() (publications map[string]string, err error) 
 			return nil, fmt.Errorf("error when processing row: %v", err)
 		}
 		dbPublications[dbPublication] = dbPublicationTables
+	}
+
+	if err = rows.Err(); err != nil {
+		return nil, fmt.Errorf("error when iterating publication rows: %v", err)
 	}
 
 	return dbPublications, err
