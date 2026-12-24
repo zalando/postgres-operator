@@ -208,6 +208,7 @@ The StatefulSet is replaced and a rolling updates is triggered if the following
 properties differ between the old and new state:
 
 - container name, ports, image, resources, env, envFrom, securityContext and volumeMounts
+- Spilo startup command
 - template labels, annotations, service account, securityContext, affinity, priority class and termination grace period
 
 Note that, changes in `SPILO_CONFIGURATION` env variable under `bootstrap.dcs`
@@ -777,6 +778,40 @@ in 5.):
 
 The `envFrom` section is treated separately and allows for a very flexible
 local configuration referencing a ConfigMap or a Secret.
+
+### Patroni rewind credentials
+
+To select a login for Patroni's rewind checks and `pg_rewind`, set both
+variables explicitly. This example uses a Secret in the cluster namespace.
+
+```yaml
+spec:
+  env:
+    - name: PATRONI_REWIND_USERNAME
+      valueFrom:
+        secretKeyRef:
+          name: rewind-credentials
+          key: username
+    - name: PATRONI_REWIND_PASSWORD
+      valueFrom:
+        secretKeyRef:
+          name: rewind-credentials
+          key: password
+```
+
+Spilo filters these variables before starting Patroni. When the operator
+sees both names in the container's `env` list, it uses Python 3 to merge
+their resolved values into `postgresql.authentication.rewind` in
+`SPILO_CONFIGURATION` and then runs `/bin/sh /launch.sh init`. This requires
+an image with Python 3 available before the standard Spilo launcher runs.
+Variables imported only through `envFrom` do not activate this behavior.
+Omit both variables to retain the image's default startup behavior.
+
+On existing clusters, verify that the login can connect to the `postgres`
+database on the source and has the [required function privileges](https://www.postgresql.org/docs/current/app-pgrewind.html).
+The operator does not grant privileges or enable `use_pg_rewind`.
+Adding or removing the pair triggers a rolling update. After changing the
+Secret contents, restart the pods in a controlled rollout to pick them up.
 
 ### Via ConfigMap
 

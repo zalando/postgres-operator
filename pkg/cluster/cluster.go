@@ -643,6 +643,10 @@ func (c *Cluster) compareContainers(description string, setA, setB []v1.Containe
 			func(a, b v1.Container) bool { return a.Name != b.Name }),
 		newCheck("new %s's %s (index %d) image does not match the current one",
 			func(a, b v1.Container) bool { return a.Image != b.Image }),
+		newCheck("new %s's %s (index %d) Spilo command does not match the current one",
+			func(a, b v1.Container) bool {
+				return a.Name == constants.PostgresContainerName && !reflect.DeepEqual(a.Command, b.Command)
+			}),
 		newCheck("new %s's %s (index %d) readiness probe does not match the current one",
 			func(a, b v1.Container) bool { return !reflect.DeepEqual(a.ReadinessProbe, b.ReadinessProbe) }),
 		newCheck("new %s's %s (index %d) liveness probe does not match the current one",

@@ -1320,6 +1320,41 @@ func generateSpiloLivenessProbe(probe, defaultProbe *v1.Probe) *v1.Probe {
 	return nil
 }
 
+// Spilo's runit service filters PATRONI_REWIND_* before starting Patroni.
+// Merge the credentials at container startup, after the kubelet has resolved
+// Secret references. Direct $(VAR) substitution into JSON cannot escape values.
+const spiloRewindScript = `import json, os, sys
+
+username = os.environ.get("PATRONI_REWIND_USERNAME")
+password = os.environ.get("PATRONI_REWIND_PASSWORD")
+if not username or not password:
+    sys.exit("PATRONI_REWIND_USERNAME and PATRONI_REWIND_PASSWORD must both be non-empty")
+config = json.loads(os.environ["SPILO_CONFIGURATION"])
+auth = config["postgresql"].setdefault("authentication", {})
+auth.setdefault("rewind", {}).update(username=username, password=password)
+os.environ["SPILO_CONFIGURATION"] = json.dumps(config, ensure_ascii=False)
+os.execv(sys.argv[1], sys.argv[1:])
+`
+
+func configureSpiloRewind(container *v1.Container) error {
+	var username, password bool
+	for _, env := range container.Env {
+		switch env.Name {
+		case "PATRONI_REWIND_USERNAME":
+			username = true
+		case "PATRONI_REWIND_PASSWORD":
+			password = true
+		}
+	}
+	if username != password {
+		return fmt.Errorf("PATRONI_REWIND_USERNAME and PATRONI_REWIND_PASSWORD must be configured together")
+	}
+	if username {
+		container.Command = []string{"python3", "-I", "-S", "-c", spiloRewindScript, "/bin/sh", "/launch.sh", "init"}
+	}
+	return nil
+}
+
 func (c *Cluster) generateStatefulSet(spec *acidv1.PostgresSpec) (*appsv1.StatefulSet, error) {
 
 	var (
@@ -1399,6 +1434,10 @@ func (c *Cluster) generateStatefulSet(spec *acidv1.PostgresSpec) (*appsv1.Statef
 		c.OpConfig.Resources.SpiloAllowPrivilegeEscalation,
 		generateCapabilities(c.OpConfig.AdditionalPodCapabilities),
 	)
+
+	if err := configureSpiloRewind(spiloContainer); err != nil {
+		return nil, err
+	}
 
 	// Patroni responds 200 to probe only if it either owns the leader lock or postgres is running and DCS is accessible
 	if c.OpConfig.EnableReadinessProbe {
