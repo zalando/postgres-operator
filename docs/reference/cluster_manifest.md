@@ -260,7 +260,7 @@ These parameters are grouped directly under  the `spec` key in the manifest.
   present and value is `true`, to the target database pod will be mounted a new
   tmpfs volume to remove this limitation. If it's not present, the decision
   about mounting a volume will be made based on operator configuration
-  (`enable_shm_volume`, which is `true` by default). It it's present and value
+  (`enable_shm_volume`, which is `true` by default). If it's present and value
   is `false`, then no volume will be mounted no matter how operator was
   configured (so you can override the operator configuration). Optional.
 
