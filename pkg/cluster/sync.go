@@ -113,7 +113,7 @@ func (c *Cluster) Sync(newSpec *acidv1.Postgresql) error {
 
 	// add or remove standby_cluster section from Patroni config depending on changes in standby section
 	if !reflect.DeepEqual(oldSpec.Spec.StandbyCluster, newSpec.Spec.StandbyCluster) {
-		if err := c.syncStandbyClusterConfiguration(); err != nil {
+		if err := c.syncStandbyClusterConfiguration(oldSpec.Spec.StandbyCluster); err != nil {
 			return fmt.Errorf("could not sync StandbyCluster configuration: %v", err)
 		}
 	}
@@ -1093,7 +1093,7 @@ func (c *Cluster) checkAndSetGlobalPostgreSQLConfiguration(pod *v1.Pod, effectiv
 
 // syncStandbyClusterConfiguration checks whether standby cluster
 // parameters have changed and if necessary sets it via the Patroni API
-func (c *Cluster) syncStandbyClusterConfiguration() error {
+func (c *Cluster) syncStandbyClusterConfiguration(previous *acidv1.StandbyDescription) error {
 	var (
 		err  error
 		pods []v1.Pod
@@ -1119,7 +1119,9 @@ func (c *Cluster) syncStandbyClusterConfiguration() error {
 
 		if c.Spec.StandbyCluster.StandbyPrimarySlotName != "" {
 			standbyOptionsToSet["primary_slot_name"] = c.Spec.StandbyCluster.StandbyPrimarySlotName
-		} else {
+		} else if previous != nil && previous.StandbyPrimarySlotName != "" {
+			// Patroni copies a new standby_cluster section verbatim. Only send
+			// null to delete a previously configured slot from an existing section.
 			standbyOptionsToSet["primary_slot_name"] = nil
 		}
 	} else {
