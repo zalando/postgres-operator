@@ -58,11 +58,9 @@ func (c *Controller) createOperatorCRD(desiredCrd *apiextv1.CustomResourceDefini
 		if _, err := c.KubeClient.CustomResourceDefinitions().Create(context.TODO(), desiredCrd, metav1.CreateOptions{}); err != nil {
 			return fmt.Errorf("could not create customResourceDefinition %q: %v", desiredCrd.Name, err)
 		}
-	}
-	if err != nil {
-		c.logger.Errorf("could not get customResourceDefinition %q: %v", desiredCrd.Name, err)
-	}
-	if crd != nil {
+	} else if err != nil {
+		return fmt.Errorf("could not get customResourceDefinition %q: %v", desiredCrd.Name, err)
+	} else {
 		c.logger.Infof("customResourceDefinition %q is already registered and will only be updated", crd.Name)
 		crd.Spec = desiredCrd.Spec
 		_, err := c.KubeClient.CustomResourceDefinitions().Update(context.TODO(), crd, metav1.UpdateOptions{})
@@ -70,7 +68,7 @@ func (c *Controller) createOperatorCRD(desiredCrd *apiextv1.CustomResourceDefini
 			return fmt.Errorf("could not update customResourceDefinition %q: %v", crd.Name, err)
 		}
 	}
-	c.logger.Infof("customResourceDefinition %q is registered", crd.Name)
+	c.logger.Infof("customResourceDefinition %q is registered", desiredCrd.Name)
 
 	return wait.PollUntilContextTimeout(context.TODO(), c.config.CRDReadyWaitInterval, c.config.CRDReadyWaitTimeout, false, func(ctx context.Context) (bool, error) {
 		c, err := c.KubeClient.CustomResourceDefinitions().Get(context.TODO(), desiredCrd.Name, metav1.GetOptions{})

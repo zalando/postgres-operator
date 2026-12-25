@@ -1,18 +1,24 @@
 package controller
 
 import (
+	"context"
 	"fmt"
 	"reflect"
 	"testing"
+	"time"
 
 	b64 "encoding/base64"
 
 	"github.com/stretchr/testify/assert"
+	acidv1 "github.com/zalando/postgres-operator/v2/pkg/apis/acid.zalan.do/v1"
 	"github.com/zalando/postgres-operator/v2/pkg/spec"
 	"github.com/zalando/postgres-operator/v2/pkg/util/config"
 	"github.com/zalando/postgres-operator/v2/pkg/util/k8sutil"
 	v1 "k8s.io/api/core/v1"
+	apiextv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	fakeapiext "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset/fake"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 )
 
 const (
@@ -34,6 +40,49 @@ func newUtilTestController() *Controller {
 }
 
 var utilTestController = newUtilTestController()
+
+func TestCreateOperatorCRD(t *testing.T) {
+	desiredCrd, err := acidv1.PostgresCRD([]string{"all"})
+	assert.NoError(t, err)
+	desiredCrd.Status.Conditions = []apiextv1.CustomResourceDefinitionCondition{
+		{Type: apiextv1.Established, Status: apiextv1.ConditionTrue},
+	}
+
+	outdatedCrd := desiredCrd.DeepCopy()
+	outdatedCrd.Spec.Names.Categories = nil
+
+	tests := []struct {
+		subTest  string
+		existing []runtime.Object
+	}{
+		{
+			subTest:  "CRD does not exist yet",
+			existing: nil,
+		},
+		{
+			subTest:  "CRD exists with an outdated spec",
+			existing: []runtime.Object{outdatedCrd},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.subTest, func(t *testing.T) {
+			crds := fakeapiext.NewSimpleClientset(tt.existing...).ApiextensionsV1()
+			controller := NewController(&spec.ControllerConfig{
+				CRDReadyWaitInterval: time.Millisecond,
+				CRDReadyWaitTimeout:  time.Second,
+			}, "util-test")
+			controller.KubeClient.CustomResourceDefinitionsGetter = crds
+
+			if err := controller.createOperatorCRD(desiredCrd); err != nil {
+				t.Fatalf("could not register the CRD: %v", err)
+			}
+
+			crd, err := crds.CustomResourceDefinitions().Get(context.TODO(), desiredCrd.Name, metav1.GetOptions{})
+			assert.NoError(t, err)
+			assert.Equal(t, desiredCrd.Spec, crd.Spec)
+		})
+	}
+}
 
 func TestPodClusterName(t *testing.T) {
 	var testTable = []struct {
