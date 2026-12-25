@@ -1797,6 +1797,50 @@ func TestTLS(t *testing.T) {
 	assert.Contains(t, postgresContainer.Env, v1.EnvVar{Name: "SSL_CA_FILE", Value: "/tls/ca.crt"})
 }
 
+func TestMountShmVolumeNeeded(t *testing.T) {
+	tests := []struct {
+		subTest  string
+		operator *bool
+		manifest *bool
+		expected bool
+	}{
+		{
+			subTest:  "not set in manifest, enabled in operator configuration",
+			operator: util.True(),
+			manifest: nil,
+			expected: true,
+		},
+		{
+			subTest:  "not set in manifest, disabled in operator configuration",
+			operator: util.False(),
+			manifest: nil,
+			expected: false,
+		},
+		{
+			subTest:  "enabled in manifest overrides operator configuration",
+			operator: util.False(),
+			manifest: util.True(),
+			expected: true,
+		},
+		{
+			subTest:  "disabled in manifest overrides operator configuration",
+			operator: util.True(),
+			manifest: util.False(),
+			expected: false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.subTest, func(t *testing.T) {
+			opConfig := config.Config{Resources: config.Resources{ShmVolume: tt.operator}}
+			spec := &acidv1.PostgresSpec{ShmVolume: tt.manifest}
+
+			needed := mountShmVolumeNeeded(opConfig, spec)
+
+			assert.Equal(t, tt.expected, *needed)
+		})
+	}
+}
+
 func TestShmVolume(t *testing.T) {
 	tests := []struct {
 		subTest string

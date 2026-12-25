@@ -813,7 +813,7 @@ func patchSidecarContainers(in []v1.Container, volumeMounts []v1.VolumeMount, su
 // Check whether or not we're requested to mount an shm volume,
 // taking into account that PostgreSQL manifest has precedence.
 func mountShmVolumeNeeded(opConfig config.Config, spec *acidv1.PostgresSpec) *bool {
-	if spec.ShmVolume != nil && *spec.ShmVolume {
+	if spec.ShmVolume != nil {
 		return spec.ShmVolume
 	}
 
