@@ -175,12 +175,44 @@ func (c *Cluster) Sync(newSpec *acidv1.Postgresql) error {
 		}
 	}
 
+	// a cluster must not get the status Running when Postgres runs in none of its pods
+	if err = c.checkPostgresRunning(); err != nil {
+		return err
+	}
+
 	// Major version upgrade must only run after success of all earlier operations, must remain last item in sync
 	if err := c.majorVersionUpgrade(); err != nil {
 		c.logger.Errorf("major version upgrade failed: %v", err)
 	}
 
 	return err
+}
+
+// checkPostgresRunning returns an error if the cluster should have pods, but none of them has a running
+// Postgres container. Sidecars are ignored, they may still be starting after a rolling update.
+func (c *Cluster) checkPostgresRunning() error {
+	if c.getNumberOfInstances(&c.Spec) <= 0 {
+		return nil
+	}
+
+	pods, err := c.listPods()
+	if err != nil {
+		return err
+	}
+	for _, pod := range pods {
+		// the phase decides as long as there is no status of the Postgres container
+		running := pod.Status.Phase == v1.PodRunning || pod.Status.Phase == ""
+		for _, container := range pod.Status.ContainerStatuses {
+			if container.Name == constants.PostgresContainerName {
+				running = container.State.Running != nil
+			}
+		}
+		if running {
+			return nil
+		}
+	}
+
+	return fmt.Errorf("no pod has a running Postgres container")
 }
 
 func (c *Cluster) syncFinalizer() error {
