@@ -6,6 +6,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	v1 "k8s.io/api/core/v1"
 )
 
 func TestMain(m *testing.M) {
@@ -333,5 +335,72 @@ func TestNewFromMap(t *testing.T) {
 				tt.validateFunc(t, cfg)
 			}
 		})
+	}
+}
+
+// fillReferences gives every map and slice field of the struct v a value
+func fillReferences(v reflect.Value) {
+	switch v.Kind() {
+	case reflect.Struct:
+		for i := 0; i < v.NumField(); i++ {
+			fillReferences(v.Field(i))
+		}
+	case reflect.Map:
+		v.Set(reflect.MakeMap(v.Type()))
+	case reflect.Slice:
+		v.Set(reflect.MakeSlice(v.Type(), 1, 1))
+	}
+}
+
+// sharedReferences returns the names of maps and slices used by both a and b
+func sharedReferences(a, b reflect.Value, name string) []string {
+	var shared []string
+	switch a.Kind() {
+	case reflect.Struct:
+		for i := 0; i < a.NumField(); i++ {
+			shared = append(shared, sharedReferences(a.Field(i), b.Field(i), a.Type().Field(i).Name)...)
+		}
+	case reflect.Map, reflect.Slice:
+		if a.Pointer() == b.Pointer() {
+			shared = append(shared, name)
+		}
+	}
+	return shared
+}
+
+func TestCopyIsIndependent(t *testing.T) {
+	orig := &Config{}
+	fillReferences(reflect.ValueOf(orig).Elem())
+	orig.LivenessProbe = &v1.Probe{PeriodSeconds: 10}
+	orig.InfrastructureRoles = []*InfrastructureRole{{UserKey: "user"}, nil}
+	orig.SidecarContainers = []v1.Container{{Name: "sidecar", Args: []string{"original"}}}
+	orig.CustomPodAnnotations["owner"] = "team-a"
+
+	copied := Copy(orig)
+	if !reflect.DeepEqual(*orig, copied) {
+		t.Errorf("copy differs from the original: expected %#v, got %#v", *orig, copied)
+	}
+	if shared := sharedReferences(reflect.ValueOf(*orig), reflect.ValueOf(copied), ""); len(shared) > 0 {
+		t.Errorf("copy shares fields with the original: %v", shared)
+	}
+
+	copied.LivenessProbe.PeriodSeconds = 20
+	copied.InfrastructureRoles[0].UserKey = "changed"
+	copied.SidecarContainers[0].Args[0] = "changed"
+	if orig.LivenessProbe.PeriodSeconds != 10 {
+		t.Errorf("changing the liveness probe of the copy changed the original")
+	}
+	if orig.InfrastructureRoles[0].UserKey != "user" {
+		t.Errorf("changing an infrastructure role of the copy changed the original")
+	}
+	if orig.SidecarContainers[0].Args[0] != "original" {
+		t.Errorf("changing a sidecar of the copy changed the original")
+	}
+}
+
+func TestCopyKeepsUnsetFields(t *testing.T) {
+	copied := Copy(&Config{})
+	if !reflect.DeepEqual(copied, Config{}) {
+		t.Errorf("expected an empty config, got %#v", copied)
 	}
 }
