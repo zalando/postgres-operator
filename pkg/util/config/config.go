@@ -2,6 +2,8 @@ package config
 
 import (
 	"encoding/json"
+	"maps"
+	"slices"
 	"strings"
 
 	"fmt"
@@ -305,14 +307,44 @@ func NewFromMap(m map[string]string) *Config {
 	return &cfg
 }
 
-// Copy creates a copy of the config
+// Copy creates a copy of the config that shares no maps or slices with the original
 func Copy(c *Config) Config {
 	cfg := *c
 
-	cfg.ClusterLabels = make(map[string]string, len(c.ClusterLabels))
-	for k, v := range c.ClusterLabels {
-		cfg.ClusterLabels[k] = v
+	cfg.CRDCategories = slices.Clone(c.CRDCategories)
+
+	cfg.LivenessProbe = c.LivenessProbe.DeepCopy()
+	cfg.AdditionalPodCapabilities = slices.Clone(c.AdditionalPodCapabilities)
+	cfg.ClusterLabels = maps.Clone(c.ClusterLabels)
+	cfg.InheritedLabels = slices.Clone(c.InheritedLabels)
+	cfg.InheritedAnnotations = slices.Clone(c.InheritedAnnotations)
+	cfg.DownscalerAnnotations = slices.Clone(c.DownscalerAnnotations)
+	cfg.IgnoredAnnotations = slices.Clone(c.IgnoredAnnotations)
+	cfg.PodToleration = maps.Clone(c.PodToleration)
+	cfg.NodeReadinessLabel = maps.Clone(c.NodeReadinessLabel)
+
+	cfg.InfrastructureRoles = slices.Clone(c.InfrastructureRoles)
+	for i, role := range cfg.InfrastructureRoles {
+		if role != nil {
+			roleCopy := *role
+			cfg.InfrastructureRoles[i] = &roleCopy
+		}
 	}
+	cfg.AdditionalOwnerRoles = slices.Clone(c.AdditionalOwnerRoles)
+
+	cfg.MaintenanceWindows = slices.Clone(c.MaintenanceWindows)
+	cfg.SidecarImages = maps.Clone(c.SidecarImages)
+	cfg.SidecarContainers = slices.Clone(c.SidecarContainers)
+	for i := range cfg.SidecarContainers {
+		cfg.SidecarContainers[i] = *c.SidecarContainers[i].DeepCopy()
+	}
+	cfg.CustomServiceAnnotations = maps.Clone(c.CustomServiceAnnotations)
+	cfg.CustomPodAnnotations = maps.Clone(c.CustomPodAnnotations)
+	cfg.TeamAPIRoleConfiguration = maps.Clone(c.TeamAPIRoleConfiguration)
+	cfg.ProtectedRoles = slices.Clone(c.ProtectedRoles)
+	cfg.PostgresSuperuserTeams = slices.Clone(c.PostgresSuperuserTeams)
+	cfg.MajorVersionUpgradeTeamAllowList = slices.Clone(c.MajorVersionUpgradeTeamAllowList)
+	cfg.PersistentVolumeClaimRetentionPolicy = maps.Clone(c.PersistentVolumeClaimRetentionPolicy)
 
 	return cfg
 }
