@@ -335,3 +335,20 @@ func TestNewFromMap(t *testing.T) {
 		})
 	}
 }
+
+func TestNewFromMapEmptyValueKeepsDefault(t *testing.T) {
+	cfg := NewFromMap(map[string]string{
+		"connection_pooler_number_of_instances": "",
+		"enable_shm_volume":                     "",
+	})
+
+	if got := cfg.ConnectionPooler.NumberOfInstances; got == nil || *got != 2 {
+		t.Errorf("expected the default of 2 connection pooler instances, got %v", got)
+	}
+	if got := cfg.ShmVolume; got == nil || !*got {
+		t.Errorf("expected enable_shm_volume to default to true, got %v", got)
+	}
+	if got := cfg.SpiloRunAsUser; got != nil {
+		t.Errorf("expected spilo_runasuser without a default to stay unset, got %d", *got)
+	}
+}

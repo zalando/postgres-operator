@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"fmt"
+	"reflect"
 
 	"github.com/zalando/postgres-operator/v2/pkg/spec"
 	"github.com/zalando/postgres-operator/v2/pkg/util/constants"
@@ -286,7 +287,8 @@ func NewFromMap(m map[string]string) *Config {
 	for _, structField := range fields {
 		key := strings.ToLower(structField.Name)
 		value, ok := m[key]
-		if !ok && structField.Default != "" {
+		// a nil pointer means "not set", so an empty value has to fall back to the default as well
+		if (!ok || (value == "" && structField.Field.Kind() == reflect.Pointer)) && structField.Default != "" {
 			value = structField.Default
 		}
 
