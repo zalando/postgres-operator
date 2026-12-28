@@ -2601,3 +2601,105 @@ func TestPgUsersCacheKeepsRemovedTeamMembersUntilDeprecated(t *testing.T) {
 	}
 	cl.OpConfig.EnableTeamMemberDeprecation = false
 }
+
+func TestUpdateRevertsRejectedPgVersion(t *testing.T) {
+	const (
+		clusterName      = "pgversion-test"
+		clusterNamespace = "test"
+	)
+
+	makeCluster := func(oldVer, newVer string, maintWindows []acidv1.MaintenanceWindow) (*Cluster, *acidv1.Postgresql, *acidv1.Postgresql) {
+		oldSpec := &acidv1.Postgresql{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      clusterName,
+				Namespace: clusterNamespace,
+			},
+			Spec: acidv1.PostgresSpec{
+				NumberOfInstances:  1,
+				PostgresqlParam:    acidv1.PostgresqlParam{PgVersion: oldVer},
+				Volume:             acidv1.Volume{Size: "1Gi"},
+				MaintenanceWindows: maintWindows,
+			},
+		}
+		newSpec := oldSpec.DeepCopy()
+		newSpec.Spec.PostgresqlParam.PgVersion = newVer
+
+		clientSet := fake.NewSimpleClientset()
+		acidClientSet := fakeacidv1.NewSimpleClientset(newSpec.DeepCopy())
+		// Real Kubernetes UpdateStatus keeps the stored spec unchanged and only persists status.
+		acidClientSet.PrependReactor("update", "postgresqls", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			if action.GetSubresource() != "status" {
+				return false, nil, nil
+			}
+			upd := action.(k8stesting.UpdateAction).GetObject().(*acidv1.Postgresql)
+			obj, err := acidClientSet.Tracker().Get(acidv1.SchemeGroupVersion.WithResource("postgresqls"), clusterNamespace, clusterName)
+			if err != nil {
+				return true, nil, err
+			}
+			stored := obj.(*acidv1.Postgresql).DeepCopy()
+			stored.Status = upd.Status
+			if err := acidClientSet.Tracker().Update(acidv1.SchemeGroupVersion.WithResource("postgresqls"), stored, clusterNamespace); err != nil {
+				return true, nil, err
+			}
+			return true, stored.DeepCopy(), nil
+		})
+		client := k8sutil.KubernetesClient{
+			DeploymentsGetter:            clientSet.AppsV1(),
+			ConfigMapsGetter:             clientSet.CoreV1(),
+			CronJobsGetter:               clientSet.BatchV1(),
+			EndpointsGetter:              clientSet.CoreV1(),
+			PersistentVolumeClaimsGetter: clientSet.CoreV1(),
+			PodDisruptionBudgetsGetter:   clientSet.PolicyV1(),
+			PodsGetter:                   clientSet.CoreV1(),
+			PostgresqlsGetter:            acidClientSet.AcidV1(),
+			ServicesGetter:               clientSet.CoreV1(),
+			ServiceAccountsGetter:        clientSet.CoreV1(),
+			SecretsGetter:                clientSet.CoreV1(),
+			StatefulSetsGetter:           clientSet.AppsV1(),
+		}
+
+		c := New(Config{
+			OpConfig: config.Config{
+				PodManagementPolicy:     "ordered_ready",
+				PodTerminateGracePeriod: &metav1.Duration{Duration: 600 * time.Second},
+				Resources: config.Resources{
+					ClusterLabels:         map[string]string{"application": "spilo"},
+					ClusterNameLabel:      "cluster-name",
+					DefaultCPURequest:     "300m",
+					DefaultCPULimit:       "300m",
+					DefaultMemoryRequest:  "300Mi",
+					DefaultMemoryLimit:    "300Mi",
+					PodRoleLabel:          "spilo-role",
+					ResourceCheckInterval: &metav1.Duration{Duration: 1 * time.Millisecond},
+					ResourceCheckTimeout:  &metav1.Duration{Duration: 1 * time.Millisecond},
+				},
+			},
+		}, client, *oldSpec.DeepCopy(), logger, record.NewFakeRecorder(20))
+
+		return c, oldSpec, newSpec
+	}
+
+	t.Run("downgrade stays on old version", func(t *testing.T) {
+		c, oldSpec, newSpec := makeCluster("17", "16", nil)
+		_ = c.Update(oldSpec, newSpec)
+		assert.Equal(t, "17", c.Spec.PostgresqlParam.PgVersion)
+		assert.Equal(t, "17", c.GetDesiredMajorVersion())
+	})
+
+	t.Run("upgrade outside maintenance window stays on old version after status update", func(t *testing.T) {
+		// Pick a weekday that is definitely not today so isInMaintenanceWindow returns false.
+		otherDay := (time.Now().UTC().Weekday() + 2) % 7
+		mw := []acidv1.MaintenanceWindow{
+			{
+				Everyday:  false,
+				Weekday:   otherDay,
+				StartTime: metav1.Time{Time: time.Date(0, 1, 1, 0, 0, 0, 0, time.UTC)},
+				EndTime:   metav1.Time{Time: time.Date(0, 1, 1, 1, 0, 0, 0, time.UTC)},
+			},
+		}
+		c, oldSpec, newSpec := makeCluster("17", "18", mw)
+		_ = c.Update(oldSpec, newSpec)
+		assert.Equal(t, "17", c.Spec.PostgresqlParam.PgVersion)
+		assert.Equal(t, "17", c.GetDesiredMajorVersion())
+	})
+}

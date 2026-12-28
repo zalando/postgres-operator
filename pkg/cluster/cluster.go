@@ -1066,11 +1066,14 @@ func (c *Cluster) Update(oldSpec, newSpec *acidv1.Postgresql) error {
 		}
 
 		if !equality.Semantic.DeepEqual(currentStatus, newSpec.Status) {
+			effectivePgVersion := newSpec.Spec.PostgresqlParam.PgVersion
 			pgUpdatedStatus, err := c.KubeClient.SetPostgresCRDStatus(c.clusterName(), newSpec)
 			if err != nil {
 				c.logger.Warningf("could not set cluster status: %v", err)
 				return
 			}
+			// UpdateStatus returns the stored CR spec, so preserve the effective PgVersion.
+			pgUpdatedStatus.Spec.PostgresqlParam.PgVersion = effectivePgVersion
 			c.setSpec(pgUpdatedStatus)
 		}
 	}()
@@ -1084,6 +1087,7 @@ func (c *Cluster) Update(oldSpec, newSpec *acidv1.Postgresql) error {
 		c.logger.Infof("postgresql major version unchanged or smaller, no changes needed")
 		// sticking with old version, this will also advance GetDesiredVersion next time.
 		newSpec.Spec.PostgresqlParam.PgVersion = oldSpec.Spec.PostgresqlParam.PgVersion
+		c.setSpec(newSpec)
 	}
 
 	// Service
