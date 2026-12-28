@@ -377,6 +377,8 @@ func (c *Controller) initController() {
 		}
 		c.clusterEventStores[i] = cache.NewStore(keyFn)
 		c.clusterEventQueues[i] = cache.NewFIFO(keyFn)
+		// the API server reads this map without locking, so it must be complete before the server starts
+		c.workerLogs[uint32(i)] = ringlog.New(c.opConfig.RingLogLines)
 	}
 
 	c.apiserver = apiserver.New(c, c.opConfig.APIPort, c.logger.Logger)
@@ -473,7 +475,6 @@ func (c *Controller) startPodInformerAndWorkers(stopCh <-chan struct{}, wg *sync
 	// start workers before queuing the initial sync events.
 	for i := range c.clusterEventQueues {
 		wg.Add(1)
-		c.workerLogs[uint32(i)] = ringlog.New(c.opConfig.RingLogLines)
 		go c.processClusterEventsQueue(i, stopCh, wg)
 	}
 	return true
