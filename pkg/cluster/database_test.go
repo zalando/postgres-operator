@@ -81,6 +81,50 @@ func (f *fakeRows) Next(dest []driver.Value) error {
 	return nil
 }
 
+type fakeUserRows struct {
+	rows [][]driver.Value
+	pos  int
+}
+
+func (f *fakeUserRows) Columns() []string {
+	return []string{"rolname", "rolpassword", "rolsuper", "rolinherit",
+		"rolcreaterole", "rolcreatedb", "rolcanlogin", "setconfig", "memberof"}
+}
+
+func (f *fakeUserRows) Close() error {
+	return nil
+}
+
+func (f *fakeUserRows) Next(dest []driver.Value) error {
+	if f.pos >= len(f.rows) {
+		return io.EOF
+	}
+	copy(dest, f.rows[f.pos])
+	f.pos++
+	return nil
+}
+
+func TestReadPgUsersFromDatabaseMarksSuffixedLoginRoleDeleted(t *testing.T) {
+	rows := &fakeUserRows{
+		rows: [][]driver.Value{
+			{"foo_deleted", "", false, true, false, false, true, []byte("{}"), []byte("{}")},
+			{"bar_deleted", "", false, true, false, false, false, []byte("{}"), []byte("{}")},
+			{"baz", "", false, true, false, false, true, []byte("{}"), []byte("{}")},
+		},
+	}
+	db := sql.OpenDB(&mockConnector{rows: rows})
+	defer db.Close()
+
+	c := &Cluster{pgDb: db}
+	c.OpConfig.RoleDeletionSuffix = "_deleted"
+	users, err := c.readPgUsersFromDatabase([]string{"foo_deleted", "bar_deleted", "baz"})
+	require.NoError(t, err)
+
+	assert.True(t, users["foo_deleted"].Deleted, "suffixed role must be deprecated even with LOGIN enabled")
+	assert.True(t, users["bar_deleted"].Deleted)
+	assert.False(t, users["baz"].Deleted)
+}
+
 func TestGetDatabases(t *testing.T) {
 	tests := []struct {
 		name    string

@@ -93,8 +93,9 @@ func (strategy DefaultUserSyncStrategy) ProduceSyncRequests(dbUsers spec.PgUserM
 	// but team roles will be renamed and denied from LOGIN
 	for name, dbUser := range dbUsers {
 		if _, exists := newUsers[name]; !exists {
-			if dbUser.Deleted {
-				// * user with deletion suffix and NOLOGIN found in database
+			if dbUser.Deleted || (strategy.RoleDeletionSuffix != "" && strings.HasSuffix(name, strategy.RoleDeletionSuffix)) {
+				// * user with deletion suffix found in database, even if an earlier
+				// partial deprecation left LOGIN enabled
 				// grant back LOGIN and rename only if original user is wanted and does not exist in database
 				originalName := strings.TrimSuffix(name, strategy.RoleDeletionSuffix)
 				_, originalUserWanted := newUsers[originalName]
@@ -102,8 +103,10 @@ func (strategy DefaultUserSyncStrategy) ProduceSyncRequests(dbUsers spec.PgUserM
 				if !originalUserWanted || originalUserAlreadyExists {
 					continue
 				}
-				// a deleted dbUser has no NOLOGIN flag, so we can add the LOGIN flag
-				dbUser.Flags = append(dbUser.Flags, constants.RoleFlagLogin)
+				// a deleted dbUser has no LOGIN flag, add it unless it is still enabled
+				if !util.SliceContains(dbUser.Flags, constants.RoleFlagLogin) {
+					dbUser.Flags = append(dbUser.Flags, constants.RoleFlagLogin)
+				}
 			} else {
 				// user found in database and not wanted in newUsers - replace LOGIN flag with NOLOGIN
 				dbUser.Flags = util.StringSliceReplaceElement(dbUser.Flags, constants.RoleFlagLogin, constants.RoleFlagNoLogin)
@@ -121,6 +124,7 @@ func (strategy DefaultUserSyncStrategy) ProduceSyncRequests(dbUsers spec.PgUserM
 func (strategy DefaultUserSyncStrategy) ExecuteSyncRequests(requests []spec.PgSyncUserRequest, db *sql.DB) error {
 	var reqretries []spec.PgSyncUserRequest
 	errors := make([]string, 0)
+	failedAlters := make(map[string]bool)
 	for _, request := range requests {
 		switch request.Kind {
 		case spec.PGSyncUserAdd:
@@ -130,6 +134,7 @@ func (strategy DefaultUserSyncStrategy) ExecuteSyncRequests(requests []spec.PgSy
 			}
 		case spec.PGsyncUserAlter:
 			if err := strategy.alterPgUser(request.User, db); err != nil {
+				failedAlters[request.User.Name] = true
 				reqretries = append(reqretries, request)
 				errors = append(errors, fmt.Sprintf("could not alter user %q: %v", request.User.Name, err))
 				// XXX: we do not allow additional owner roles to be members of database owners
@@ -141,6 +146,8 @@ func (strategy DefaultUserSyncStrategy) ExecuteSyncRequests(requests []spec.PgSy
 						errors = append(errors, fmt.Sprintf("could not resolve owner membership for %q: %v", request.User.Name, err))
 					}
 				}
+			} else {
+				delete(failedAlters, request.User.Name)
 			}
 		case spec.PGSyncAlterSet:
 			if err := strategy.alterPgUserSet(request.User, db); err != nil {
@@ -148,6 +155,13 @@ func (strategy DefaultUserSyncStrategy) ExecuteSyncRequests(requests []spec.PgSy
 				errors = append(errors, fmt.Sprintf("could not set custom user %q parameters: %v", request.User.Name, err))
 			}
 		case spec.PGSyncUserRename:
+			if failedAlters[request.User.Name] {
+				// Do not rename a role whose preceding ALTER failed. For a removed team
+				// member this would leave a LOGIN-enabled <role>_deleted role behind
+				// while the retry targets the old name. Retry the rename with the ALTER.
+				reqretries = append(reqretries, request)
+				continue
+			}
 			if err := strategy.alterPgUserRename(request.User, db); err != nil {
 				reqretries = append(reqretries, request)
 				errors = append(errors, fmt.Sprintf("could not rename custom user %q: %v", request.User.Name, err))
@@ -204,6 +218,9 @@ func (strategy DefaultUserSyncStrategy) alterPgUserRename(user spec.PgUser, db *
 	if user.Deleted {
 		newName := strings.TrimSuffix(user.Name, strategy.RoleDeletionSuffix)
 		query = fmt.Sprintf(alterUserRenameSQL, user.Name, newName, "")
+	} else if strategy.RoleDeletionSuffix != "" && strings.HasSuffix(user.Name, strategy.RoleDeletionSuffix) {
+		// never append the deletion suffix more than once
+		return nil
 	} else {
 		query = fmt.Sprintf(alterUserRenameSQL, user.Name, user.Name, strategy.RoleDeletionSuffix)
 	}
