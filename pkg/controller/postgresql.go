@@ -435,16 +435,19 @@ func (c *Controller) processClusterEventsQueue(idx int, stopCh <-chan struct{}, 
 	}()
 
 	for {
-		_, err := (*c.clusterEventQueues[idx]).Pop(cache.PopProcessFunc(func(obj interface{}, isInitialList bool) error {
-			event, ok := obj.(ClusterEvent)
-			if !ok {
-				c.logger.Errorf("could not cast to cluster event")
-				return nil // skip event to keep processing
-			}
-			c.processEvent(event, isInitialList)
-			if err := c.clusterEventStores[idx].Delete(obj); err != nil {
-				c.logger.Errorf("failed to delete key from lookup store: %v", err)
-			}
+		// a closed queue still hands out its remaining events, do not start processing them on shutdown
+		select {
+		case <-stopCh:
+			return
+		default:
+		}
+
+		var isInitialList bool
+		// Pop holds the queue lock while calling the process function, so the event is only taken from
+		// the queue there and processed afterwards. Otherwise queueClusterEvent would block until the
+		// worker finishes, stalling the informer handler and with it the events of all other clusters.
+		obj, err := (*c.clusterEventQueues[idx]).Pop(cache.PopProcessFunc(func(_ interface{}, initialList bool) error {
+			isInitialList = initialList
 			return nil
 		}))
 		if err != nil {
@@ -454,6 +457,17 @@ func (c *Controller) processClusterEventsQueue(idx int, stopCh <-chan struct{}, 
 			c.logger.Errorf("error when processing cluster events queue: %v", err)
 			continue
 		}
+		event, ok := obj.(ClusterEvent)
+		if !ok {
+			c.logger.Errorf("could not cast to cluster event")
+			continue // skip event to keep processing
+		}
+		// This has to happen before processing the event: queueClusterEvent skips an update while another
+		// one is in the store, relying on the worker to read the latest manifest after that point.
+		if err := c.clusterEventStores[idx].Delete(obj); err != nil {
+			c.logger.Errorf("failed to delete key from lookup store: %v", err)
+		}
+		c.processEvent(event, isInitialList)
 	}
 }
 
@@ -556,6 +570,18 @@ func (c *Controller) queueClusterEvent(informerOldSpec, informerNewSpec *acidv1.
 	}
 
 	lg := c.logger.WithField("worker", workerID).WithField("cluster-name", clusterName)
+	if eventType == EventUpdate {
+		// An update is applied based on the diff between its old spec and the latest manifest, which the
+		// worker reads when processing the event. A pending update therefore covers this change as well.
+		// Replacing it would lose the older of the two old specs and with it a part of the diff.
+		_, pending, err := c.clusterEventStores[workerID].Get(clusterEvent)
+		if err != nil {
+			lg.Warningf("could not get event from the lookup store: %v", err)
+		} else if pending {
+			lg.Infof("%s event is covered by the one already pending", eventType)
+			return
+		}
+	}
 	if err := c.clusterEventStores[workerID].Add(clusterEvent); err != nil {
 		lg.Errorf("error while storing cluster event for lookup: %v", clusterEvent)
 	}

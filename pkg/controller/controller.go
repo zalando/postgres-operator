@@ -52,6 +52,7 @@ type Controller struct {
 	controllerID     string
 	curWorkerID      uint32 //initialized with 0
 	curWorkerCluster sync.Map
+	clusterWorkersMu sync.Mutex
 	clusterWorkers   map[spec.NamespacedName]uint32
 	clustersMu       sync.RWMutex
 	clusters         map[spec.NamespacedName]*cluster.Cluster
