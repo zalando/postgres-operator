@@ -1500,6 +1500,9 @@ func (c *Cluster) generateStatefulSet(spec *acidv1.PostgresSpec) (*appsv1.Statef
 	if err != nil {
 		return nil, fmt.Errorf("could not generate pod template: %v", err)
 	}
+	if err := c.validateIRSAEnvironmentOverrides(podTemplate); err != nil {
+		return nil, err
+	}
 
 	if volumeClaimTemplate, err = c.generatePersistentVolumeClaimTemplate(spec.Volume.Size,
 		spec.Volume.StorageClass, spec.Volume.Selector); err != nil {
