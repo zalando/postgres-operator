@@ -404,7 +404,9 @@ func (c *Controller) getInfrastructureRole(
 func (c *Controller) loadPostgresTeams() {
 	pgTeams, err := c.KubeClient.PostgresTeamsGetter.PostgresTeams(c.opConfig.WatchedNamespace).List(context.TODO(), metav1.ListOptions{})
 	if err != nil {
+		// keep the current map: loading an empty list would remove all additional teams and members
 		c.logger.Errorf("could not list postgres team objects: %v", err)
+		return
 	}
 
 	c.pgTeamMap.Load(pgTeams)
