@@ -4,9 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"encoding/json"
 	"errors"
 	"io"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -131,6 +133,49 @@ func TestGetDatabases(t *testing.T) {
 
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestWaitForLogicalReplicationSlots(t *testing.T) {
+	queryErr := errors.New("query failed")
+	var inactive, lagging logicalReplicationSlotIssues
+	require.NoError(t, json.Unmarshal([]byte(`{"non_streaming":[{"slot_name":"slot","state":"inactive"}]}`), &inactive))
+	require.NoError(t, json.Unmarshal([]byte(`{"lagging":[{"slot_name":"slot","lag_bytes":"100"}]}`), &lagging))
+	tests := []struct {
+		name       string
+		results    []logicalReplicationSlotIssues
+		err        error
+		want       logicalReplicationSlotIssues
+		wantErr    error
+		wantChecks int
+	}{
+		{name: "ready", results: []logicalReplicationSlotIssues{{}}, wantChecks: 1},
+		{name: "reconnected", results: []logicalReplicationSlotIssues{inactive, {}}, wantChecks: 2},
+		{name: "timeout", results: []logicalReplicationSlotIssues{inactive}, want: inactive, wantChecks: 3},
+		{name: "lagging", results: []logicalReplicationSlotIssues{lagging}, want: lagging, wantChecks: 1},
+		{name: "lag while waiting", results: []logicalReplicationSlotIssues{inactive, lagging}, want: lagging, wantChecks: 2},
+		{name: "query error", err: queryErr, wantErr: queryErr, wantChecks: 1},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			checks := 0
+			got, err := waitForLogicalReplicationSlots(func() (logicalReplicationSlotIssues, error) {
+				checks++
+				if tt.err != nil {
+					return logicalReplicationSlotIssues{}, tt.err
+				}
+				index := checks - 1
+				if index >= len(tt.results) {
+					index = len(tt.results) - 1
+				}
+				return tt.results[index], nil
+			}, time.Millisecond, 3*time.Millisecond)
+
+			assert.ErrorIs(t, err, tt.wantErr)
+			assert.Equal(t, tt.want, got)
+			assert.Equal(t, tt.wantChecks, checks)
 		})
 	}
 }
