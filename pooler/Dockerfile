@@ -1,4 +1,5 @@
 ARG BASE_IMAGE=alpine:3.22
+ARG PGBOUNCER_VERSION
 FROM ${BASE_IMAGE} AS build_stage
 
 RUN apk add -U --no-cache \
@@ -17,8 +18,14 @@ RUN apk add -U --no-cache \
 
 WORKDIR /src
 
-RUN git clone --single-branch --depth 1 https://github.com/pgbouncer/pgbouncer.git . && \
-    git checkout $(git describe --tags $(git rev-list --tags --max-count=1))
+ARG PGBOUNCER_VERSION
+RUN if [ -n "${PGBOUNCER_VERSION}" ]; then \
+        tag="pgbouncer_$(printf '%s' "${PGBOUNCER_VERSION}" | tr '.' '_')"; \
+    else \
+        tag=$(git ls-remote --tags --sort='v:refname' https://github.com/pgbouncer/pgbouncer.git 'refs/tags/pgbouncer_*' | \
+            awk '$2 !~ /\^\{\}$/ {sub("refs/tags/", "", $2); print $2}' | tail -n 1); \
+    fi && \
+    git clone --single-branch --depth 1 --branch "$tag" https://github.com/pgbouncer/pgbouncer.git .
 
 RUN git submodule init && git submodule update
 

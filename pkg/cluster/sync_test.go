@@ -7,14 +7,17 @@ import (
 	"io"
 	"net/http"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	batchv1 "k8s.io/api/batch/v1"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/record"
 
 	"github.com/golang/mock/gomock"
 	"github.com/pkg/errors"
@@ -35,6 +38,29 @@ import (
 var patroniLogger = logrus.New().WithField("test", "patroni")
 var acidClientSet = fakeacidv1.NewSimpleClientset()
 var clientSet = fake.NewSimpleClientset()
+
+func TestDeleteLogicalBackupJobWithoutCachedJob(t *testing.T) {
+	const (
+		namespace   = "default"
+		clusterName = "acid-test"
+		prefix      = "logical-backup-"
+	)
+	cronJobName := prefix + clusterName
+	cronClient := fake.NewSimpleClientset(&batchv1.CronJob{
+		ObjectMeta: metav1.ObjectMeta{Name: cronJobName, Namespace: namespace},
+	})
+	cluster := &Cluster{
+		Postgresql:    acidv1.Postgresql{ObjectMeta: metav1.ObjectMeta{Name: clusterName, Namespace: namespace}},
+		Config:        Config{OpConfig: config.Config{LogicalBackup: config.LogicalBackup{LogicalBackupJobPrefix: prefix}}},
+		KubeClient:    k8sutil.KubernetesClient{CronJobsGetter: cronClient.BatchV1()},
+		kubeResources: kubeResources{LogicalBackupJob: nil},
+		logger:        logrus.New().WithField("test", "delete-logical-backup-job"),
+	}
+
+	assert.NoError(t, cluster.deleteLogicalBackupJob())
+	_, err := cronClient.BatchV1().CronJobs(namespace).Get(context.TODO(), cronJobName, metav1.GetOptions{})
+	assert.True(t, k8sutil.ResourceNotFound(err), "cron job should be deleted: %v", err)
+}
 
 func newMockPod(ip string) *v1.Pod {
 	return &v1.Pod{
@@ -66,6 +92,50 @@ func newFakeK8sSyncSecretsClient() (k8sutil.KubernetesClient, *fake.Clientset) {
 	return k8sutil.KubernetesClient{
 		SecretsGetter: clientSet.CoreV1(),
 	}, clientSet
+}
+
+func TestLogIRSAMigrationProgress(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		pods    []v1.Pod
+		listErr error
+		want    string
+	}{
+		{name: "no pods", want: "none of 0 observed pods carry the kube2iam annotation"},
+		{name: "no legacy annotation", pods: []v1.Pod{{}}, want: "none of 1 observed pods carry the kube2iam annotation"},
+		{
+			name: "legacy annotation remains",
+			pods: []v1.Pod{
+				{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{constants.KubeIAmAnnotation: "legacy-role"}}},
+				{},
+			},
+			want: "1/2 observed pods still carry the kube2iam annotation",
+		},
+		{name: "list fails", listErr: fmt.Errorf("pod list denied"), want: "IRSA migration: could not list pods: could not get list of pods: pod list denied"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			for index := range tt.pods {
+				tt.pods[index].Labels = map[string]string{"cluster-name": "acid-test"}
+			}
+			clientSet := fake.NewSimpleClientset()
+			clientSet.PrependReactor("list", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				return true, &v1.PodList{Items: tt.pods}, tt.listErr
+			})
+			var output strings.Builder
+			log := logrus.New()
+			log.SetOutput(&output)
+			cluster := New(Config{OpConfig: config.Config{Resources: config.Resources{ClusterNameLabel: "cluster-name"}}},
+				k8sutil.KubernetesClient{PodsGetter: clientSet.CoreV1()},
+				acidv1.Postgresql{ObjectMeta: metav1.ObjectMeta{Name: "acid-test"}}, log.WithField("test", "IRSA"), record.NewFakeRecorder(1))
+			cluster.logIRSAMigrationProgress()
+			assert.Contains(t, output.String(), tt.want)
+			if tt.listErr == nil {
+				assert.Contains(t, output.String(), "pod rotation and IRSA token injection have not been verified")
+			}
+			assert.NotContains(t, output.String(), "migration complete")
+			assert.NotContains(t, output.String(), "have rotated")
+		})
+	}
 }
 
 func TestPodIsWithinDesiredReplicas(t *testing.T) {
