@@ -101,6 +101,13 @@ major version upgrade only during these periods. Make sure they are at least
 twice as long as your configured `resync_period` to guarantee that operator
 actions can be triggered.
 
+For upgrades from Postgres 17 or newer, the operator waits up to two minutes for
+all persistent logical replication slots to have streaming WAL senders before
+starting the upgrade. If a slot is inactive or its sender is not streaming,
+the operator postpones the upgrade and checks again on a later reconciliation.
+Intentionally inactive slots must therefore have a streaming consumer before
+the upgrade can proceed.
+
 ### Upgrade annotations
 
 When an upgrade is executed, the operator sets an annotation in the PostgreSQL
