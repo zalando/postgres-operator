@@ -7,14 +7,17 @@ import (
 	"io"
 	"net/http"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	batchv1 "k8s.io/api/batch/v1"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/record"
 
 	"github.com/golang/mock/gomock"
 	"github.com/pkg/errors"
@@ -35,6 +38,29 @@ import (
 var patroniLogger = logrus.New().WithField("test", "patroni")
 var acidClientSet = fakeacidv1.NewSimpleClientset()
 var clientSet = fake.NewSimpleClientset()
+
+func TestDeleteLogicalBackupJobWithoutCachedJob(t *testing.T) {
+	const (
+		namespace   = "default"
+		clusterName = "acid-test"
+		prefix      = "logical-backup-"
+	)
+	cronJobName := prefix + clusterName
+	cronClient := fake.NewSimpleClientset(&batchv1.CronJob{
+		ObjectMeta: metav1.ObjectMeta{Name: cronJobName, Namespace: namespace},
+	})
+	cluster := &Cluster{
+		Postgresql:    acidv1.Postgresql{ObjectMeta: metav1.ObjectMeta{Name: clusterName, Namespace: namespace}},
+		Config:        Config{OpConfig: config.Config{LogicalBackup: config.LogicalBackup{LogicalBackupJobPrefix: prefix}}},
+		KubeClient:    k8sutil.KubernetesClient{CronJobsGetter: cronClient.BatchV1()},
+		kubeResources: kubeResources{LogicalBackupJob: nil},
+		logger:        logrus.New().WithField("test", "delete-logical-backup-job"),
+	}
+
+	assert.NoError(t, cluster.deleteLogicalBackupJob())
+	_, err := cronClient.BatchV1().CronJobs(namespace).Get(context.TODO(), cronJobName, metav1.GetOptions{})
+	assert.True(t, k8sutil.ResourceNotFound(err), "cron job should be deleted: %v", err)
+}
 
 func newMockPod(ip string) *v1.Pod {
 	return &v1.Pod{
@@ -66,6 +92,74 @@ func newFakeK8sSyncSecretsClient() (k8sutil.KubernetesClient, *fake.Clientset) {
 	return k8sutil.KubernetesClient{
 		SecretsGetter: clientSet.CoreV1(),
 	}, clientSet
+}
+
+func TestLogIRSAMigrationProgress(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		pods    []v1.Pod
+		listErr error
+		want    string
+	}{
+		{name: "no pods", want: "none of 0 observed pods carry the kube2iam annotation"},
+		{name: "no legacy annotation", pods: []v1.Pod{{}}, want: "none of 1 observed pods carry the kube2iam annotation"},
+		{
+			name: "legacy annotation remains",
+			pods: []v1.Pod{
+				{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{constants.KubeIAmAnnotation: "legacy-role"}}},
+				{},
+			},
+			want: "1/2 observed pods still carry the kube2iam annotation",
+		},
+		{name: "list fails", listErr: fmt.Errorf("pod list denied"), want: "IRSA migration: could not list pods: could not get list of pods: pod list denied"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			for index := range tt.pods {
+				tt.pods[index].Labels = map[string]string{"cluster-name": "acid-test"}
+			}
+			clientSet := fake.NewSimpleClientset()
+			clientSet.PrependReactor("list", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				return true, &v1.PodList{Items: tt.pods}, tt.listErr
+			})
+			var output strings.Builder
+			log := logrus.New()
+			log.SetOutput(&output)
+			cluster := New(Config{OpConfig: config.Config{Resources: config.Resources{ClusterNameLabel: "cluster-name"}}},
+				k8sutil.KubernetesClient{PodsGetter: clientSet.CoreV1()},
+				acidv1.Postgresql{ObjectMeta: metav1.ObjectMeta{Name: "acid-test"}}, log.WithField("test", "IRSA"), record.NewFakeRecorder(1))
+			cluster.logIRSAMigrationProgress()
+			assert.Contains(t, output.String(), tt.want)
+			if tt.listErr == nil {
+				assert.Contains(t, output.String(), "pod rotation and IRSA token injection have not been verified")
+			}
+			assert.NotContains(t, output.String(), "migration complete")
+			assert.NotContains(t, output.String(), "have rotated")
+		})
+	}
+}
+
+func TestPodIsWithinDesiredReplicas(t *testing.T) {
+	cluster := &Cluster{Postgresql: acidv1.Postgresql{
+		ObjectMeta: metav1.ObjectMeta{Name: "acid-test-cluster"},
+	}}
+	tests := []struct {
+		name             string
+		podName          string
+		desiredReplicas  int32
+		shouldBeIncluded bool
+	}{
+		{name: "ordinal within desired replicas", podName: "acid-test-cluster-1", desiredReplicas: 2, shouldBeIncluded: true},
+		{name: "ordinal removed by scale down", podName: "acid-test-cluster-2", desiredReplicas: 2, shouldBeIncluded: false},
+		{name: "all pods removed by scale down to zero", podName: "acid-test-cluster-0", desiredReplicas: 0, shouldBeIncluded: false},
+		{name: "unknown pod name is retained", podName: "old-cluster-pod", desiredReplicas: 2, shouldBeIncluded: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: tt.podName}}
+			assert.Equal(t, tt.shouldBeIncluded, cluster.podIsWithinDesiredReplicas(pod, tt.desiredReplicas))
+		})
+	}
 }
 
 func TestSyncStatefulSetsAnnotations(t *testing.T) {
@@ -191,6 +285,7 @@ func TestPodAnnotationsSync(t *testing.T) {
 				PatroniAPICheckTimeout:  &metav1.Duration{Duration: 5 * time.Second},
 				PodManagementPolicy:     "ordered_ready",
 				CustomPodAnnotations:    customPodAnnotations,
+				PodServiceAccountName:   "postgres-pod",
 				ConnectionPooler: config.ConnectionPooler{
 					ConnectionPoolerDefaultCPURequest:    "100m",
 					ConnectionPoolerDefaultCPULimit:      "100m",
@@ -1086,4 +1181,54 @@ func TestCreateExtensionsInOrder(t *testing.T) {
 	created, errs := run(map[string]string{"missing": "public", "hstore": "public"}, "hstore")
 	assert.Equal(t, []string{"hstore"}, created)
 	assert.Equal(t, []string{`extension "missing" is not available`}, errs)
+}
+
+func TestRetryPatroniSlotDeletionAfterPatchFailure(t *testing.T) {
+	const slotName = "manual_repro"
+	configured := acidv1.Patroni{Slots: map[string]map[string]string{
+		slotName: {"type": "logical", "plugin": "pgoutput", "database": "foo"},
+	}}
+	effective := acidv1.Patroni{Slots: map[string]map[string]string{
+		slotName:   configured.Slots[slotName],
+		"external": {"type": "physical"},
+	}}
+	pg := acidv1.Postgresql{Spec: acidv1.PostgresSpec{Patroni: configured}}
+	client, _ := newFakeK8sSyncClient()
+	cluster := New(Config{}, client, pg, logger, eventRecorder)
+
+	mockClient := mocks.NewMockHTTPClient(gomock.NewController(t))
+	slotDeletionResponse := func(status int, responseBody string) func(*http.Request) (*http.Response, error) {
+		return func(req *http.Request) (*http.Response, error) {
+			assert.Equal(t, http.MethodPatch, req.Method)
+			assert.Equal(t, "/config", req.URL.Path)
+			body, err := io.ReadAll(req.Body)
+			assert.NoError(t, err)
+			assert.JSONEq(t, `{"slots":{"manual_repro":null}}`, string(body))
+			return &http.Response{StatusCode: status, Body: io.NopCloser(bytes.NewBufferString(responseBody))}, nil
+		}
+	}
+	gomock.InOrder(
+		mockClient.EXPECT().Do(gomock.Any()).DoAndReturn(slotDeletionResponse(http.StatusConflict, "temporary conflict")),
+		mockClient.EXPECT().Do(gomock.Any()).DoAndReturn(slotDeletionResponse(http.StatusOK, "{}")),
+	)
+	cluster.patroni = patroni.New(patroniLogger, mockClient)
+
+	pod := newMockPod("192.168.100.1")
+	patched, _, err := cluster.checkAndSetGlobalPostgreSQLConfiguration(pod, effective, cluster.Spec.Patroni, nil, nil)
+	assert.NoError(t, err)
+	assert.False(t, patched, "the slot is already configured")
+
+	cluster.Spec.Patroni.Slots = nil
+	patched, _, err = cluster.checkAndSetGlobalPostgreSQLConfiguration(pod, effective, cluster.Spec.Patroni, nil, nil)
+	assert.ErrorContains(t, err, "temporary conflict")
+	assert.False(t, patched)
+
+	patched, _, err = cluster.checkAndSetGlobalPostgreSQLConfiguration(pod, effective, cluster.Spec.Patroni, nil, nil)
+	assert.NoError(t, err)
+	assert.True(t, patched, "the next sync should retry the deletion")
+
+	delete(effective.Slots, slotName)
+	patched, _, err = cluster.checkAndSetGlobalPostgreSQLConfiguration(pod, effective, cluster.Spec.Patroni, nil, nil)
+	assert.NoError(t, err)
+	assert.False(t, patched, "successful deletion must not be sent again")
 }

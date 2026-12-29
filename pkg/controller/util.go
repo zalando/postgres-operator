@@ -31,6 +31,7 @@ func (c *Controller) makeClusterConfig() cluster.Config {
 		PgTeamMap:           &c.pgTeamMap,
 		InfrastructureRoles: infrastructureRoles,
 		PodServiceAccount:   c.PodServiceAccount,
+		PodInformer:         c.podInformer,
 	}
 }
 

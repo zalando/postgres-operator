@@ -3,6 +3,7 @@ package cluster
 import (
 	"bytes"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"net"
 	"strings"
@@ -30,7 +31,8 @@ const (
 
 	getUsersForRetention = `SELECT r.rolname, right(r.rolname, 6) AS roldatesuffix
 	        FROM pg_roles r
-	        JOIN unnest($1::text[]) AS u(name) ON r.rolname LIKE u.name || '%'
+	        JOIN unnest($1::text[]) AS u(name) ON length(r.rolname) = length(u.name) + 6
+			AND left(r.rolname, length(u.name)) = u.name
 			AND right(r.rolname, 6) ~ '^[0-9\.]+$'
 			ORDER BY 1;`
 
@@ -128,6 +130,47 @@ func (c *Cluster) getLaggingLogicalReplicationSlots(podName *spec.NamespacedName
 		return "", fmt.Errorf("could not execute logical replication slot lag query: %w", err)
 	}
 	return strings.TrimSpace(output), nil
+}
+
+type logicalReplicationSlotIssues struct {
+	Lagging []struct {
+		SlotName string `json:"slot_name"`
+		LagBytes string `json:"lag_bytes"`
+	} `json:"lagging"`
+	NonStreaming []struct {
+		SlotName string `json:"slot_name"`
+		State    string `json:"state"`
+	} `json:"non_streaming"`
+}
+
+func logicalReplicationSlotIssuesQuery(threshold int64) string {
+	return fmt.Sprintf(`WITH slots AS (
+		SELECT s.slot_name, s.temporary, s.active, r.state,
+			pg_catalog.pg_wal_lsn_diff(pg_catalog.pg_current_wal_lsn(), s.confirmed_flush_lsn) AS lag_bytes
+		FROM pg_catalog.pg_replication_slots s
+		LEFT JOIN pg_catalog.pg_stat_replication r ON r.pid = s.active_pid
+		WHERE s.slot_type = 'logical'
+	)
+	SELECT json_build_object(
+		'lagging', COALESCE(json_agg(json_build_object('slot_name', slot_name, 'lag_bytes', COALESCE(lag_bytes::text, 'unknown')))
+			FILTER (WHERE lag_bytes IS NULL OR lag_bytes > %d), '[]'::json),
+		'non_streaming', COALESCE(json_agg(json_build_object('slot_name', slot_name, 'state', COALESCE(state, 'inactive')))
+			FILTER (WHERE NOT temporary AND (NOT active OR state IS DISTINCT FROM 'streaming')), '[]'::json)
+	) FROM slots`, threshold)
+}
+
+func (c *Cluster) getLogicalReplicationSlotIssues(podName *spec.NamespacedName, threshold int64) (logicalReplicationSlotIssues, error) {
+	var issues logicalReplicationSlotIssues
+	query := logicalReplicationSlotIssuesQuery(threshold)
+
+	output, err := c.ExecCommand(podName, "psql", "-X", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-U", c.OpConfig.SuperUsername, "-d", "postgres", "-c", query)
+	if err != nil {
+		return issues, fmt.Errorf("could not execute logical replication slot query: %w", err)
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(output)), &issues); err != nil {
+		return issues, fmt.Errorf("could not parse logical replication slot query result: %w", err)
+	}
+	return issues, nil
 }
 
 func (c *Cluster) databaseAccessDisabled() bool {

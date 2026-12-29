@@ -435,11 +435,12 @@ func (c *Controller) initSharedInformers() {
 func (c *Controller) Run(stopCh <-chan struct{}, wg *sync.WaitGroup) {
 	c.initController()
 
-	// start workers reading from the events queue to prevent the initial sync from blocking on it.
-	for i := range c.clusterEventQueues {
-		wg.Add(1)
-		c.workerLogs[uint32(i)] = ringlog.New(c.opConfig.RingLogLines)
-		go c.processClusterEventsQueue(i, stopCh, wg)
+	wg.Add(1)
+	go c.apiserver.Run(stopCh, wg)
+
+	// start the pod informer before cluster workers: initial sync can wait for pod events.
+	if !c.startPodInformerAndWorkers(stopCh, wg) {
+		return
 	}
 
 	// populate clusters before starting nodeInformer that relies on it and run the initial sync
@@ -447,11 +448,9 @@ func (c *Controller) Run(stopCh <-chan struct{}, wg *sync.WaitGroup) {
 		panic("could not acquire initial list of clusters")
 	}
 
-	wg.Add(5 + util.Bool2Int(c.opConfig.EnablePostgresTeamCRD))
-	go c.runPodInformer(stopCh, wg)
+	wg.Add(3 + util.Bool2Int(c.opConfig.EnablePostgresTeamCRD))
 	go c.runPostgresqlInformer(stopCh, wg)
 	go c.clusterResync(stopCh, wg)
-	go c.apiserver.Run(stopCh, wg)
 	go c.kubeNodesInformer(stopCh, wg)
 
 	if c.opConfig.EnablePostgresTeamCRD {
@@ -459,6 +458,24 @@ func (c *Controller) Run(stopCh <-chan struct{}, wg *sync.WaitGroup) {
 	}
 
 	c.logger.Info("started working in background")
+}
+
+func (c *Controller) startPodInformerAndWorkers(stopCh <-chan struct{}, wg *sync.WaitGroup) bool {
+	wg.Add(1)
+	go c.runPodInformer(stopCh, wg)
+
+	if !cache.WaitForCacheSync(stopCh, c.podInformer.HasSynced) {
+		c.logger.Warn("pod informer cache synchronization was interrupted")
+		return false
+	}
+
+	// start workers before queuing the initial sync events.
+	for i := range c.clusterEventQueues {
+		wg.Add(1)
+		c.workerLogs[uint32(i)] = ringlog.New(c.opConfig.RingLogLines)
+		go c.processClusterEventsQueue(i, stopCh, wg)
+	}
+	return true
 }
 
 func (c *Controller) runPodInformer(stopCh <-chan struct{}, wg *sync.WaitGroup) {

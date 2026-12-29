@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Masterminds/semver/v3"
 	"github.com/zalando/postgres-operator/v2/pkg/spec"
 	"github.com/zalando/postgres-operator/v2/pkg/util"
+	"github.com/zalando/postgres-operator/v2/pkg/util/retryutil"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -20,6 +22,8 @@ const (
 	majorVersionUpgradeFailureAnnotation     = "last-major-upgrade-failure"
 	logicalReplicationSlotLagThreshold       = 2 * 16 * 1024 * 1024
 	logicalReplicationSlotLagCheckMinVersion = 17 * 10000
+	logicalReplicationSlotStreamingInterval  = 5 * time.Second
+	logicalReplicationSlotStreamingTimeout   = 2 * time.Minute
 )
 
 // IsBiggerPostgresVersion Compare two Postgres version numbers
@@ -114,6 +118,22 @@ func (c *Cluster) criticalOperationLabel(pods []v1.Pod, value *string) error {
 		}
 	}
 	return nil
+}
+
+func waitForLogicalReplicationSlots(check func() (logicalReplicationSlotIssues, error), interval, timeout time.Duration) (logicalReplicationSlotIssues, error) {
+	var issues logicalReplicationSlotIssues
+	var queryErr error
+	err := retryutil.Retry(interval, timeout, func() (bool, error) {
+		issues, queryErr = check()
+		return len(issues.Lagging) > 0 || len(issues.NonStreaming) == 0, queryErr
+	})
+	if queryErr != nil {
+		return issues, queryErr
+	}
+	if err != nil && len(issues.NonStreaming) == 0 {
+		return issues, err
+	}
+	return issues, nil
 }
 
 /*
@@ -228,12 +248,18 @@ func (c *Cluster) majorVersionUpgrade() error {
 	if allRunning {
 		podName := &spec.NamespacedName{Namespace: masterPod.Namespace, Name: masterPod.Name}
 		if c.currentMajorVersion >= logicalReplicationSlotLagCheckMinVersion {
-			laggingSlots, err := c.getLaggingLogicalReplicationSlots(podName, logicalReplicationSlotLagThreshold)
+			issues, err := waitForLogicalReplicationSlots(func() (logicalReplicationSlotIssues, error) {
+				return c.getLogicalReplicationSlotIssues(podName, logicalReplicationSlotLagThreshold)
+			}, logicalReplicationSlotStreamingInterval, logicalReplicationSlotStreamingTimeout)
 			if err != nil {
-				return fmt.Errorf("could not check logical replication slot lag: %w", err)
+				return fmt.Errorf("could not check logical replication slots: %w", err)
 			}
-			if laggingSlots != "" {
-				c.logger.Errorf("skipping major version upgrade, logical replication slot lag exceeds %d bytes (slot_name|lag_bytes): %s", logicalReplicationSlotLagThreshold, laggingSlots)
+			if len(issues.Lagging) > 0 {
+				c.logger.Errorf("skipping major version upgrade, logical replication slot lag exceeds %d bytes: %+v", logicalReplicationSlotLagThreshold, issues.Lagging)
+				return nil
+			}
+			if len(issues.NonStreaming) > 0 {
+				c.logger.Warnf("skipping major version upgrade, logical replication slots are not streaming: %+v", issues.NonStreaming)
 				return nil
 			}
 		}
