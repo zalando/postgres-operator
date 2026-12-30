@@ -391,7 +391,7 @@ func (c *Cluster) createEndpoint(role PostgresRole) (*v1.Endpoints, error) {
 
 	endpoints, err := c.KubeClient.Endpoints(endpointsSpec.Namespace).Create(context.TODO(), endpointsSpec, metav1.CreateOptions{})
 	if err != nil {
-		return nil, fmt.Errorf("could not create %s endpoint: %v", role, err)
+		return nil, fmt.Errorf("could not create %s endpoint: %w", role, err)
 	}
 
 	c.Endpoints[role] = endpoints
