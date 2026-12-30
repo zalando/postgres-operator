@@ -23,6 +23,7 @@ import (
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -1512,6 +1513,30 @@ func TestNodeAffinity(t *testing.T) {
 
 	assert.NotNil(t, s.Spec.Template.Spec.Affinity.NodeAffinity, "node affinity in statefulset shouldn't be nil")
 	assert.Equal(t, s.Spec.Template.Spec.Affinity.NodeAffinity, nodeAff, "cluster template has correct node affinity")
+}
+
+func TestNodeAffinityReadinessLabelOrder(t *testing.T) {
+	cluster := New(Config{}, k8sutil.KubernetesClient{}, acidv1.Postgresql{}, logger, eventRecorder)
+	nodeReadinessLabel := map[string]string{
+		"lifecycle-status": "ready",
+		"nodepool":         "platform",
+		"postgres_ready":   "true",
+		"zone":             "a",
+	}
+
+	expected := []v1.NodeSelectorRequirement{
+		{Key: "lifecycle-status", Operator: v1.NodeSelectorOpIn, Values: []string{"ready"}},
+		{Key: "nodepool", Operator: v1.NodeSelectorOpIn, Values: []string{"platform"}},
+		{Key: "postgres_ready", Operator: v1.NodeSelectorOpIn, Values: []string{"true"}},
+		{Key: "zone", Operator: v1.NodeSelectorOpIn, Values: []string{"a"}},
+	}
+
+	// map iteration order is random, so an unsorted result would differ between syncs
+	for i := 0; i < 20; i++ {
+		affinity := cluster.nodeAffinity(nodeReadinessLabel, nil)
+		terms := affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
+		assert.Equal(t, expected, terms[0].MatchExpressions, "node readiness match expressions should be sorted by key")
+	}
 }
 
 func TestPodAffinity(t *testing.T) {
@@ -4673,9 +4698,6 @@ func TestGenerateContainerWithEnvFrom(t *testing.T) {
 func TestTopologySpreadConstraints(t *testing.T) {
 	clusterName := "acid-test-cluster"
 	namespace := "default"
-	labelSelector := &metav1.LabelSelector{
-		MatchLabels: cluster.labelsSet(true),
-	}
 
 	pg := acidv1.Postgresql{
 		ObjectMeta: metav1.ObjectMeta{
@@ -4696,7 +4718,6 @@ func TestTopologySpreadConstraints(t *testing.T) {
 					MaxSkew:           1,
 					TopologyKey:       "topology.kubernetes.io/zone",
 					WhenUnsatisfiable: v1.DoNotSchedule,
-					LabelSelector:     labelSelector,
 				},
 			},
 		},
@@ -4714,11 +4735,17 @@ func TestTopologySpreadConstraints(t *testing.T) {
 
 	s, err := cluster.generateStatefulSet(&pg.Spec)
 	assert.NoError(t, err)
-	assert.Contains(t, s.Spec.Template.Spec.TopologySpreadConstraints, v1.TopologySpreadConstraint{
-		MaxSkew:           int32(1),
-		TopologyKey:       "topology.kubernetes.io/zone",
-		WhenUnsatisfiable: v1.DoNotSchedule,
-		LabelSelector:     labelSelector,
-	},
-	)
+	constraints := s.Spec.Template.Spec.TopologySpreadConstraints
+	if len(constraints) != 1 {
+		t.Fatalf("expected 1 topology spread constraint, got %d", len(constraints))
+	}
+	constraint := constraints[0]
+	if constraint.LabelSelector == nil {
+		t.Fatal("expected topology spread constraint to have a label selector")
+	}
+	assert.Equal(t, int32(1), constraint.MaxSkew)
+	assert.Equal(t, "topology.kubernetes.io/zone", constraint.TopologyKey)
+	assert.Equal(t, v1.DoNotSchedule, constraint.WhenUnsatisfiable)
+	assert.Equal(t, cluster.labelsSet(true), labels.Set(constraint.LabelSelector.MatchLabels))
+	assert.Nil(t, pg.Spec.TopologySpreadConstraints[0].LabelSelector, "generating the statefulset must not mutate the spec")
 }

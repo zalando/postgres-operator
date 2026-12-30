@@ -6,18 +6,24 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Masterminds/semver/v3"
 	"github.com/zalando/postgres-operator/v2/pkg/spec"
 	"github.com/zalando/postgres-operator/v2/pkg/util"
+	"github.com/zalando/postgres-operator/v2/pkg/util/retryutil"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 )
 
 const (
-	majorVersionUpgradeSuccessAnnotation = "last-major-upgrade-success"
-	majorVersionUpgradeFailureAnnotation = "last-major-upgrade-failure"
+	majorVersionUpgradeSuccessAnnotation     = "last-major-upgrade-success"
+	majorVersionUpgradeFailureAnnotation     = "last-major-upgrade-failure"
+	logicalReplicationSlotLagThreshold       = 2 * 16 * 1024 * 1024
+	logicalReplicationSlotLagCheckMinVersion = 17 * 10000
+	logicalReplicationSlotStreamingInterval  = 5 * time.Second
+	logicalReplicationSlotStreamingTimeout   = 2 * time.Minute
 )
 
 // IsBiggerPostgresVersion Compare two Postgres version numbers
@@ -114,6 +120,22 @@ func (c *Cluster) criticalOperationLabel(pods []v1.Pod, value *string) error {
 	return nil
 }
 
+func waitForLogicalReplicationSlots(check func() (logicalReplicationSlotIssues, error), interval, timeout time.Duration) (logicalReplicationSlotIssues, error) {
+	var issues logicalReplicationSlotIssues
+	var queryErr error
+	err := retryutil.Retry(interval, timeout, func() (bool, error) {
+		issues, queryErr = check()
+		return len(issues.Lagging) > 0 || len(issues.NonStreaming) == 0, queryErr
+	})
+	if queryErr != nil {
+		return issues, queryErr
+	}
+	if err != nil && len(issues.NonStreaming) == 0 {
+		return issues, err
+	}
+	return issues, nil
+}
+
 /*
 Execute upgrade when mode is set to manual or full or when the owning team is allowed for upgrade (and mode is "off").
 
@@ -200,18 +222,12 @@ func (c *Cluster) majorVersionUpgrade() error {
 		c.logger.Error("could not get cluster members data from Patroni API, skipping major version upgrade")
 		return err
 	}
-	patroniData, err := c.patroni.GetMemberData(masterPod)
+	patroniVer, err := c.getPatroniVersion(masterPod)
 	if err != nil {
-		c.logger.Error("could not get members data from Patroni API, skipping major version upgrade")
+		c.logger.Error("could not get Patroni version, skipping major version upgrade")
 		return err
 	}
-	patroniVer, err := semver.NewVersion(patroniData.Patroni.Version)
-	if err != nil {
-		c.logger.Error("error parsing Patroni version")
-		patroniVer, _ = semver.NewVersion("3.0.4")
-	}
-	verConstraint, _ := semver.NewConstraint(">= 3.0.4")
-	checkStreaming, _ := verConstraint.Validate(patroniVer)
+	checkStreaming := patroniVer.GreaterThanEqual(semver.MustParse(minPatroniVersionWithReplicationState))
 
 	for _, member := range members {
 		if PostgresRole(member.Role) == Leader {
@@ -230,6 +246,24 @@ func (c *Cluster) majorVersionUpgrade() error {
 	isUpgradeSuccess := true
 	numberOfPods := len(pods)
 	if allRunning {
+		podName := &spec.NamespacedName{Namespace: masterPod.Namespace, Name: masterPod.Name}
+		if c.currentMajorVersion >= logicalReplicationSlotLagCheckMinVersion {
+			issues, err := waitForLogicalReplicationSlots(func() (logicalReplicationSlotIssues, error) {
+				return c.getLogicalReplicationSlotIssues(podName, logicalReplicationSlotLagThreshold)
+			}, logicalReplicationSlotStreamingInterval, logicalReplicationSlotStreamingTimeout)
+			if err != nil {
+				return fmt.Errorf("could not check logical replication slots: %w", err)
+			}
+			if len(issues.Lagging) > 0 {
+				c.logger.Errorf("skipping major version upgrade, logical replication slot lag exceeds %d bytes: %+v", logicalReplicationSlotLagThreshold, issues.Lagging)
+				return nil
+			}
+			if len(issues.NonStreaming) > 0 {
+				c.logger.Warnf("skipping major version upgrade, logical replication slots are not streaming: %+v", issues.NonStreaming)
+				return nil
+			}
+		}
+
 		c.logger.Infof("healthy cluster ready to upgrade, current: %d desired: %d", c.currentMajorVersion, desiredVersion)
 		if c.currentMajorVersion < desiredVersion {
 			defer func() error {
@@ -243,7 +277,6 @@ func (c *Cluster) majorVersionUpgrade() error {
 				return fmt.Errorf("failed to assign critical-operation label: %s", err)
 			}
 
-			podName := &spec.NamespacedName{Namespace: masterPod.Namespace, Name: masterPod.Name}
 			c.logger.Infof("triggering major version upgrade on pod %s of %d pods", masterPod.Name, numberOfPods)
 			c.eventRecorder.Eventf(c.GetReference(), v1.EventTypeNormal, "Major Version Upgrade", "starting major version upgrade on pod %s of %d pods", masterPod.Name, numberOfPods)
 			upgradeCommand := fmt.Sprintf("set -o pipefail && /usr/bin/python3 /scripts/inplace_upgrade.py %d 2>&1 | tee last_upgrade.log", numberOfPods)

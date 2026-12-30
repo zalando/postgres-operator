@@ -289,6 +289,33 @@ See [infrastructure roles secret](https://github.com/zalando/postgres-operator/b
 and [infrastructure roles configmap](https://github.com/zalando/postgres-operator/blob/master/manifests/infrastructure-roles-configmap.yaml)
 for the examples.
 
+#### Good to know
+
+* Infrastructure roles are read when the operator starts. Restart the operator
+  after creating or changing the referenced secrets, e.g. to rotate a password.
+* A `secretname` without namespace refers to the operator namespace in the CRD
+  configuration, but to the `default` namespace in the ConfigMap. Use the
+  `namespace/name` format to be explicit.
+* `defaultuservalue` and `defaultrolevalue` set the user name and role
+  membership when the secret does not contain them, so the secret only needs
+  the password.
+* For each cluster, the operator stores the role credentials in a secret in
+  the cluster namespace, named after `secret_name_template`, and updates it
+  when the password changes. Sidecars or exporters running next to the cluster
+  can read it.
+
+Example of a monitoring role for the [postgres_exporter](https://github.com/prometheus-community/postgres_exporter),
+whose password is the only key of the secret:
+
+```yaml
+# ConfigMap
+infrastructure_roles_secrets: "secretname:postgres-operator/monitoring-role,passwordkey:password,defaultuservalue:postgres_exporter,defaultrolevalue:pg_monitor"
+```
+
+The exporter of the cluster `acid-minimal-cluster` then reads the user name
+and password from the `postgres-exporter.acid-minimal-cluster.credentials.postgresql.acid.zalan.do`
+secret, with the default `secret_name_template`.
+
 ### Teams API roles
 
 These roles are meant for database activity of human users. It's possible to
@@ -764,10 +791,14 @@ metadata:
   name: acid-minimal-cluster
 spec:
   topologySpreadConstraints:
-    - maxskew: 1
+    - maxSkew: 1
       topologyKey: topology.kubernetes.io/zone
       whenUnsatisfiable: DoNotSchedule
 ```
+
+The operator sets the `labelSelector` of each constraint to the labels of the
+cluster's pods, so pods of the same Postgres cluster are spread among each other.
+A `labelSelector` defined in the manifest is replaced by the operator.
 
 ## In-place major version upgrade
 
@@ -815,6 +846,12 @@ Note, a time zone is required for `timestamp` in the format of `+00:00` (UTC).
 
 The operator will try to find the WAL location based on the configured
 `wal_[s3|gs]_bucket` or `wal_az_storage_account` and the specified `uid`.
+When `timestamp` is set and `s3_wal_path` is omitted, the operator automatically
+populates `CLONE_SCOPE` (from `clone.cluster`), `CLONE_METHOD=CLONE_WITH_WALE`,
+`CLONE_WAL_BUCKET_SCOPE_PREFIX=""`, `CLONE_WAL_S3_BUCKET` (from operator
+`wal_s3_bucket`), and `CLONE_WAL_BUCKET_SCOPE_SUFFIX=/<uid>`. See
+[Restoring physical backups](administrator.md#restoring-physical-backups) for which
+`CLONE_*` variables belong in `pod_environment_configmap`.
 You can find the UID of the source cluster in its metadata:
 
 ```yaml
@@ -1217,6 +1254,29 @@ spec:
 The `enableConnectionPooler` flag is not required when the `connectionPooler`
 section is present in the manifest. But, it can be used to disable/remove the
 pooler while keeping its configuration.
+
+By default the `connectionPooler` section configures both poolers. To give the
+replica pooler different settings, add a `replicaConnectionPooler` section
+containing only the values that should differ:
+
+```
+spec:
+  enableConnectionPooler: true
+  enableReplicaConnectionPooler: true
+  connectionPooler:
+    numberOfInstances: 2
+    mode: "transaction"
+  replicaConnectionPooler:
+    # the replica pooler runs more instances in session mode, everything
+    # else is inherited from connectionPooler
+    numberOfInstances: 4
+    mode: "session"
+```
+
+Unlike `connectionPooler`, this section does not enable anything on its own -
+`enableReplicaConnectionPooler` is still required. It also does not accept
+`schema` or `user`, because both poolers connect through the same database
+objects, which are created once per cluster from `connectionPooler`.
 
 By default, [`PgBouncer`](https://www.pgbouncer.org/) is used as connection pooler.
 To find out about pool modes read the `PgBouncer` [docs](https://www.pgbouncer.org/config.html#pooler_mode)

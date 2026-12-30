@@ -53,7 +53,7 @@ new Postgres cluster CRD is submitted:
 ## Status
 
 This project is currently in active development. It is however already
-[used internally by Zalando](https://jobs.zalando.com/tech/blog/postgresql-in-a-time-of-kubernetes/)
+[used internally by Zalando](https://engineering.zalando.com/posts/2017/06/postgresql-in-a-time-of-kubernetes.html)
 in order to run Postgres clusters on K8s in larger numbers for staging
 environments and a growing number of production clusters. In this environment
 the operator is deployed to multiple K8s clusters, where users deploy
@@ -86,7 +86,7 @@ Please, report any issues discovered to https://github.com/zalando/postgres-oper
 
 - "Zalando Postgres Operator in Production: the way of Helm" by Zangir Kapishov on [medium](https://medium.com/@zkapishov/zalando-postgres-operator-in-production-the-way-of-helm-ccfd639ccb2d), Jan. 2023.
 
-- "Chaos testing of a Postgres cluster managed by the Zalando Postgres Operator" by Nikolay Sivko on [coroot](https://coroot.com/blog/chaos-testing-zalando-postgres-operator), Aug. 2022.
+- "Chaos testing of a Postgres cluster managed by the Zalando Postgres Operator" by Nikolay Sivko on [coroot](https://coroot.com/blog/chaos-testing-of-a-postgres-cluster-managed-by-the-zalando-postgres-operator/), Aug. 2022.
 
 - "Getting started with the Zalando Operator for PostgreSQL" by Daniel Westermann on [dbi services blog](https://www.dbi-services.com/blog/getting-started-with-the-zalando-operator-for-postgresql/), Mar. 2021.
 
@@ -98,4 +98,4 @@ Please, report any issues discovered to https://github.com/zalando/postgres-oper
 
 - "Running PostgreSQL in Google Kubernetes Engine" by Kenneth Rørvik on [Repill Linpro blog](https://www.redpill-linpro.com/techblog/2019/09/28/postgres-in-kubernetes.html), Sep. 2019.
 
-- "Zalando Postgres Operator: One Year Later" by Sergey Dudoladov on [Open Source Zalando](https://opensource.zalando.com/blog/2018/11/postgres-operator/), Nov. 2018
+- "Zalando Postgres Operator: One Year Later" by Sergey Dudoladov on [Open Source Zalando](https://engineering.zalando.com/posts/2018/11/postgres-operator.html), Nov. 2018

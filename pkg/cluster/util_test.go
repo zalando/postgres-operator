@@ -39,7 +39,9 @@ func mustParseTime(s string) metav1.Time {
 }
 
 func newFakeK8sAnnotationsClient() (k8sutil.KubernetesClient, *k8sFake.Clientset) {
-	clientSet := k8sFake.NewSimpleClientset()
+	clientSet := k8sFake.NewSimpleClientset(&v1.ServiceAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: "postgres-pod", Namespace: namespace},
+	})
 	acidClientSet := fakeacidv1.NewSimpleClientset()
 
 	return k8sutil.KubernetesClient{
@@ -308,8 +310,9 @@ func newInheritedAnnotationsCluster(client k8sutil.KubernetesClient) (*Cluster, 
 					ConnectionPoolerDefaultMemoryLimit:   "100Mi",
 					NumberOfInstances:                    k8sutil.Int32ToPointer(1),
 				},
-				PDBNameFormat:       "postgres-{cluster}-pdb",
-				PodManagementPolicy: "ordered_ready",
+				PDBNameFormat:         "postgres-{cluster}-pdb",
+				PodManagementPolicy:   "ordered_ready",
+				PodServiceAccountName: "postgres-pod",
 				Resources: config.Resources{
 					ClusterLabels:         map[string]string{"application": "spilo"},
 					ClusterNameLabel:      "cluster-name",
