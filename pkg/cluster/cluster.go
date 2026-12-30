@@ -93,9 +93,10 @@ type Cluster struct {
 	mu               sync.Mutex
 	userSyncStrategy spec.UserSyncer
 	deleteOptions    metav1.DeleteOptions
-	podEventsStore   cache.Store
-	podEventsQueue   *cache.FIFO
-	replicationSlots map[string]interface{}
+	podEventsStore             cache.Store
+	podEventsQueue             *cache.FIFO
+	replicationSlots           map[string]interface{}
+	pendingStreamSlotDeletions map[string]struct{}
 
 	irsaAdmissionFailures sync.Map
 	irsaAdmissionPending  bool
@@ -167,9 +168,10 @@ func New(cfg Config, kubeClient k8sutil.KubernetesClient, pgSpec acidv1.Postgres
 		deleteOptions:       metav1.DeleteOptions{PropagationPolicy: &deletePropagationPolicy},
 		podEventsStore:      podEventsStore,
 		podEventsQueue:      podEventsQueue,
-		KubeClient:          kubeClient,
-		currentMajorVersion: 0,
-		replicationSlots:    make(map[string]interface{}),
+		KubeClient:                 kubeClient,
+		currentMajorVersion:        0,
+		replicationSlots:           make(map[string]interface{}),
+		pendingStreamSlotDeletions: make(map[string]struct{}),
 	}
 	cluster.logger = logger.WithField("pkg", "cluster").WithField("cluster-name", cluster.clusterName())
 	cluster.teamsAPIClient = teams.NewTeamsAPI(cfg.OpConfig.TeamsAPIUrl, logger)
@@ -1243,7 +1245,7 @@ func (c *Cluster) Update(oldSpec, newSpec *acidv1.Postgresql) error {
 	}
 
 	// streams
-	if len(newSpec.Spec.Streams) > 0 || len(oldSpec.Spec.Streams) != len(newSpec.Spec.Streams) {
+	if len(newSpec.Spec.Streams) > 0 || len(oldSpec.Spec.Streams) != len(newSpec.Spec.Streams) || len(c.pendingStreamSlotDeletions) > 0 {
 		c.logger.Debug("syncing streams")
 		if err := c.syncStreams(); err != nil {
 			c.logger.Errorf("could not sync streams: %v", err)

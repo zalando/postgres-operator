@@ -167,7 +167,7 @@ func (c *Cluster) Sync(newSpec *acidv1.Postgresql) error {
 	// sync if manifest stream count is different from stream CR count
 	// it can be that they are always different due to grouping of manifest streams
 	// but we would catch missed removals on update
-	if len(c.Spec.Streams) != len(c.Streams) {
+	if len(c.Spec.Streams) != len(c.Streams) || len(c.pendingStreamSlotDeletions) > 0 {
 		c.logger.Debug("syncing streams")
 		if err = c.syncStreams(); err != nil {
 			err = fmt.Errorf("could not sync streams: %v", err)

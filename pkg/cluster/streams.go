@@ -432,17 +432,49 @@ func (c *Cluster) syncStreams() error {
 		}
 	}
 
+	return c.syncStreamPatroniAndResources(databaseSlots, slotsToSync)
+}
+
+func (c *Cluster) syncStreamPatroniAndResources(databaseSlots map[string]map[string]zalandov1.Slot, slotsToSync map[string]map[string]string) error {
+	if c.pendingStreamSlotDeletions == nil {
+		c.pendingStreamSlotDeletions = make(map[string]struct{})
+	}
+	for slotName, slot := range slotsToSync {
+		if slot == nil {
+			c.pendingStreamSlotDeletions[slotName] = struct{}{}
+		} else {
+			delete(c.pendingStreamSlotDeletions, slotName)
+		}
+	}
+	for slotName := range c.pendingStreamSlotDeletions {
+		if _, exists := slotsToSync[slotName]; !exists {
+			slotsToSync[slotName] = nil
+		}
+	}
+
 	c.logger.Debug("syncing logical replication slots")
 	pods, err := c.listPods()
 	if err != nil {
 		return fmt.Errorf("could not get list of pods to sync logical replication slots via Patroni API: %v", err)
 	}
+	if len(pods) == 0 {
+		return fmt.Errorf("could not sync logical replication slots via Patroni API: cluster has no pods")
+	}
 
 	// sync logical replication slots in Patroni config
+	requiredPatroniConfig := c.Spec.Patroni
 	requiredPatroniConfig.Slots = slotsToSync
 	configPatched, _, _, err := c.syncPatroniConfig(pods, requiredPatroniConfig, nil)
 	if err != nil {
 		c.logger.Warningf("Patroni config updated? %v - errors during config sync: %v", configPatched, err)
+		if !configPatched {
+			return fmt.Errorf("could not sync logical replication slots via Patroni API: %v", err)
+		}
+	}
+	for slotName, slot := range slotsToSync {
+		if slot == nil {
+			delete(c.pendingStreamSlotDeletions, slotName)
+		}
 	}
 
 	// finally sync stream CRDs
