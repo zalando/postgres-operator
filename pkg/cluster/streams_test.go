@@ -1,14 +1,19 @@
 package cluster
 
 import (
+	"bytes"
+	"context"
 	"fmt"
+	"io"
+	"net/http"
 	"reflect"
 	"strings"
-
-	"context"
 	"testing"
+	"time"
 
+	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
+	"github.com/zalando/postgres-operator/v2/mocks"
 	acidv1 "github.com/zalando/postgres-operator/v2/pkg/apis/acid.zalan.do/v1"
 	zalandov1 "github.com/zalando/postgres-operator/v2/pkg/apis/zalando.org/v1"
 	fakezalandov1 "github.com/zalando/postgres-operator/v2/pkg/generated/clientset/versioned/fake"
@@ -16,9 +21,12 @@ import (
 	"github.com/zalando/postgres-operator/v2/pkg/util/config"
 	"github.com/zalando/postgres-operator/v2/pkg/util/constants"
 	"github.com/zalando/postgres-operator/v2/pkg/util/k8sutil"
+	"github.com/zalando/postgres-operator/v2/pkg/util/patroni"
 
+	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	k8sFake "k8s.io/client-go/kubernetes/fake"
 )
 
 var (
@@ -888,4 +896,216 @@ func TestDeleteStreams(t *testing.T) {
 	streams, err = cluster.KubeClient.FabricEventStreams(namespace).List(context.TODO(), listOptions)
 	assert.NoError(t, err)
 	assert.Equalf(t, 0, len(streams.Items), "unexpected number of streams found: got %d, but expected none", len(streams.Items))
+}
+
+func newStreamSyncTestCluster(t *testing.T, clusterName string, streams []acidv1.Stream) (*Cluster, *mocks.MockHTTPClient) {
+	t.Helper()
+	zClient := fakezalandov1.NewSimpleClientset()
+	kClient := k8sFake.NewSimpleClientset()
+	kubeClient := k8sutil.KubernetesClient{
+		FabricEventStreamsGetter: zClient.ZalandoV1(),
+		PostgresqlsGetter:        zClient.AcidV1(),
+		PodsGetter:               kClient.CoreV1(),
+		StatefulSetsGetter:       kClient.AppsV1(),
+	}
+
+	testPg := acidv1.Postgresql{
+		TypeMeta: metav1.TypeMeta{
+			Kind:       "Postgresql",
+			APIVersion: "acid.zalan.do/v1",
+		},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      clusterName,
+			Namespace: namespace,
+		},
+		Spec: acidv1.PostgresSpec{
+			TeamID:  "acid",
+			Volume:  acidv1.Volume{Size: "1Gi"},
+			Streams: streams,
+		},
+	}
+
+	cluster := New(
+		Config{
+			OpConfig: config.Config{
+				PodManagementPolicy:     "ordered_ready",
+				PatroniAPICheckInterval: &metav1.Duration{Duration: time.Millisecond},
+				PatroniAPICheckTimeout:  &metav1.Duration{Duration: 10 * time.Millisecond},
+				Resources: config.Resources{
+					ClusterLabels:        map[string]string{"application": "spilo"},
+					ClusterNameLabel:     "cluster-name",
+					DefaultCPURequest:    "300m",
+					DefaultCPULimit:      "300m",
+					DefaultMemoryRequest: "300Mi",
+					DefaultMemoryLimit:   "300Mi",
+					PodRoleLabel:         "spilo-role",
+				},
+			},
+		}, kubeClient, testPg, logger, eventRecorder)
+
+	_, err := cluster.KubeClient.Postgresqls(namespace).Create(context.TODO(), &testPg, metav1.CreateOptions{})
+	assert.NoError(t, err)
+
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      clusterName + "-0",
+			Namespace: namespace,
+			Labels:    cluster.labelsSet(false),
+		},
+		Status: v1.PodStatus{
+			PodIP: "192.168.100.1",
+		},
+	}
+	_, err = cluster.KubeClient.Pods(namespace).Create(context.TODO(), pod, metav1.CreateOptions{})
+	assert.NoError(t, err)
+
+	mockHTTP := mocks.NewMockHTTPClient(gomock.NewController(t))
+	cluster.patroni = patroni.New(patroniLogger, mockHTTP)
+	return cluster, mockHTTP
+}
+
+func TestSyncStreamPatroniFailureSkipsEventStreamSync(t *testing.T) {
+	testSlot := map[string]string{
+		"database": dbName,
+		"plugin":   constants.EventStreamSourcePluginType,
+		"type":     "logical",
+	}
+	testStreams := []acidv1.Stream{
+		{
+			ApplicationId: appId,
+			Database:      dbName,
+			Tables: map[string]acidv1.StreamTable{
+				"data.bar": {
+					EventType: "stream-type-a",
+				},
+			},
+		},
+	}
+	cluster, mockHTTP := newStreamSyncTestCluster(t, "acid-stream-patroni-fail", testStreams)
+
+	databaseSlots := map[string]map[string]zalandov1.Slot{
+		dbName: {
+			slotName: {
+				Slot: testSlot,
+			},
+		},
+	}
+	slotsToSync := map[string]map[string]string{
+		slotName: testSlot,
+	}
+
+	gomock.InOrder(
+		// First sync: GET /config succeeds, PATCH /config fails
+		mockHTTP.EXPECT().Get("http://192.168.100.1:8008/config").Return(&http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(bytes.NewBufferString(`{"ttl":30,"postgresql":{"parameters":{"max_connections":"100"}}}`)),
+		}, nil),
+		mockHTTP.EXPECT().Do(gomock.Any()).DoAndReturn(func(req *http.Request) (*http.Response, error) {
+			assert.Equal(t, http.MethodPatch, req.Method)
+			assert.Equal(t, "/config", req.URL.Path)
+			return &http.Response{
+				StatusCode: http.StatusConflict,
+				Body:       io.NopCloser(bytes.NewBufferString("temporary conflict")),
+			}, nil
+		}),
+		// Second sync: GET /config and PATCH /config succeed
+		mockHTTP.EXPECT().Get("http://192.168.100.1:8008/config").Return(&http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(bytes.NewBufferString(`{"ttl":30,"postgresql":{"parameters":{"max_connections":"100"}}}`)),
+		}, nil),
+		mockHTTP.EXPECT().Do(gomock.Any()).DoAndReturn(func(req *http.Request) (*http.Response, error) {
+			assert.Equal(t, http.MethodPatch, req.Method)
+			assert.Equal(t, "/config", req.URL.Path)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(bytes.NewBufferString("{}")),
+			}, nil
+		}),
+	)
+
+	err := cluster.syncStreamPatroniAndResources(databaseSlots, slotsToSync)
+	assert.ErrorContains(t, err, "temporary conflict")
+
+	listOptions := metav1.ListOptions{LabelSelector: cluster.labelsSet(false).String()}
+	streams, listErr := cluster.KubeClient.FabricEventStreams(namespace).List(context.TODO(), listOptions)
+	assert.NoError(t, listErr)
+	assert.Empty(t, streams.Items, "FabricEventStream must not be created when Patroni slot sync fails")
+
+	err = cluster.syncStreamPatroniAndResources(databaseSlots, slotsToSync)
+	assert.NoError(t, err)
+
+	streams, listErr = cluster.KubeClient.FabricEventStreams(namespace).List(context.TODO(), listOptions)
+	assert.NoError(t, listErr)
+	assert.Len(t, streams.Items, 1, "FabricEventStream should be created once Patroni slot sync succeeds")
+}
+
+func TestRetryStreamSlotDeletionAfterPatroniFailure(t *testing.T) {
+	cluster, mockHTTP := newStreamSyncTestCluster(t, "acid-stream-slot-delete-retry", nil)
+
+	// Simulate an existing FabricEventStream CR tracked in cluster.Streams after stream removal from Spec.
+	existingFES := &zalandov1.FabricEventStream{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      cluster.Name + "-12345",
+			Namespace: namespace,
+			Labels:    cluster.labelsSet(false),
+		},
+		Spec: zalandov1.FabricEventStreamSpec{
+			ApplicationId: appId,
+		},
+	}
+	createdFES, err := cluster.KubeClient.FabricEventStreams(namespace).Create(context.TODO(), existingFES, metav1.CreateOptions{})
+	assert.NoError(t, err)
+	cluster.Streams[appId] = createdFES
+
+	effectiveConfigWithSlot := fmt.Sprintf(`{"ttl":30,"slots":{"%s":{"database":"%s","plugin":"%s","type":"logical"}},"postgresql":{"parameters":{"max_connections":"100"}}}`,
+		slotName, dbName, constants.EventStreamSourcePluginType)
+	effectiveConfigWithoutSlot := `{"ttl":30,"postgresql":{"parameters":{"max_connections":"100"}}}`
+
+	expectGetConfig := func(body string) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewBufferString(body))}, nil
+	}
+	expectPatchSlotDelete := func(status int, responseBody string) func(*http.Request) (*http.Response, error) {
+		return func(req *http.Request) (*http.Response, error) {
+			assert.Equal(t, http.MethodPatch, req.Method)
+			assert.Equal(t, "/config", req.URL.Path)
+			body, readErr := io.ReadAll(req.Body)
+			assert.NoError(t, readErr)
+			assert.JSONEq(t, fmt.Sprintf(`{"slots":{"%s":null}}`, slotName), string(body))
+			return &http.Response{StatusCode: status, Body: io.NopCloser(bytes.NewBufferString(responseBody))}, nil
+		}
+	}
+
+	gomock.InOrder(
+		// First sync: publication dropped -> slotsToSync has slotName: nil, but Patroni PATCH fails
+		mockHTTP.EXPECT().Get("http://192.168.100.1:8008/config").Return(expectGetConfig(effectiveConfigWithSlot)),
+		mockHTTP.EXPECT().Do(gomock.Any()).DoAndReturn(expectPatchSlotDelete(http.StatusConflict, "temporary conflict")),
+		// Second sync: publication already dropped -> slotsToSync is empty, pending deletion must still be retried
+		mockHTTP.EXPECT().Get("http://192.168.100.1:8008/config").Return(expectGetConfig(effectiveConfigWithSlot)),
+		mockHTTP.EXPECT().Do(gomock.Any()).DoAndReturn(expectPatchSlotDelete(http.StatusOK, "{}")),
+		// Third sync: slot removed from Patroni -> no PATCH should be sent
+		mockHTTP.EXPECT().Get("http://192.168.100.1:8008/config").Return(expectGetConfig(effectiveConfigWithoutSlot)),
+	)
+
+	databaseSlots := map[string]map[string]zalandov1.Slot{dbName: {}}
+
+	// 1. First sync after stream removal fails on Patroni PATCH
+	err = cluster.syncStreamPatroniAndResources(databaseSlots, map[string]map[string]string{slotName: nil})
+	assert.ErrorContains(t, err, "temporary conflict")
+	assert.Contains(t, cluster.pendingStreamSlotDeletions, slotName)
+	assert.Contains(t, cluster.Streams, appId, "removed stream must remain tracked until Patroni slot deletion succeeds")
+
+	// 2. Next reconciliation has empty slotsToSync (publication was already dropped), but retries slot deletion
+	err = cluster.syncStreamPatroniAndResources(databaseSlots, map[string]map[string]string{})
+	assert.NoError(t, err)
+	assert.NotContains(t, cluster.pendingStreamSlotDeletions, slotName)
+	assert.NotContains(t, cluster.Streams, appId)
+
+	listOptions := metav1.ListOptions{LabelSelector: cluster.labelsSet(false).String()}
+	streams, listErr := cluster.KubeClient.FabricEventStreams(namespace).List(context.TODO(), listOptions)
+	assert.NoError(t, listErr)
+	assert.Empty(t, streams.Items, "FabricEventStream should be deleted once Patroni slot deletion succeeds")
+
+	// 3. Subsequent sync does not send slot deletion again
+	err = cluster.syncStreamPatroniAndResources(databaseSlots, map[string]map[string]string{})
+	assert.NoError(t, err)
 }
