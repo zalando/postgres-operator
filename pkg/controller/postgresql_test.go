@@ -2,24 +2,30 @@ package controller
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	acidv1 "github.com/zalando/postgres-operator/v2/pkg/apis/acid.zalan.do/v1"
+	fakeacidv1 "github.com/zalando/postgres-operator/v2/pkg/generated/clientset/versioned/fake"
 	"github.com/zalando/postgres-operator/v2/pkg/spec"
 	"github.com/zalando/postgres-operator/v2/pkg/util"
+	"github.com/zalando/postgres-operator/v2/pkg/util/k8sutil"
 	"github.com/zalando/postgres-operator/v2/pkg/util/ringlog"
 	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	kyaml "k8s.io/apimachinery/pkg/util/yaml"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 )
 
@@ -495,5 +501,195 @@ func TestPostgresqlUpdateQueuesNothingWhenOwnershipIsLost(t *testing.T) {
 
 	if events := c.clusterEventStores[0].List(); len(events) != 0 {
 		t.Errorf("losing ownership should queue nothing, queued %d", len(events))
+	}
+}
+
+func testPostgresqlVersion(name, resourceVersion string) *acidv1.Postgresql {
+	return &acidv1.Postgresql{ObjectMeta: metav1.ObjectMeta{
+		Name: name, Namespace: "default", UID: types.UID("uid-" + name), ResourceVersion: resourceVersion}}
+}
+
+// popClusterEvent takes the next event like a worker does, or fails if there is none
+func popClusterEvent(t *testing.T, c *Controller) ClusterEvent {
+	t.Helper()
+	if len(c.clusterEventStores[0].List()) == 0 {
+		t.Fatal("expected a pending event")
+	}
+	obj, err := c.clusterEventQueues[0].Pop(func(interface{}, bool) error { return nil })
+	if err != nil {
+		t.Fatalf("could not pop event: %v", err)
+	}
+	if err := c.clusterEventStores[0].Delete(obj); err != nil {
+		t.Fatalf("could not delete event from the store: %v", err)
+	}
+	return obj.(ClusterEvent)
+}
+
+func TestPendingUpdatesAreCombined(t *testing.T) {
+	c := newPostgresqlTestControllerWithQueues()
+	update := func(oldVersion, newVersion string) {
+		c.queueClusterEvent(testPostgresqlVersion("acid-test", oldVersion), testPostgresqlVersion("acid-test", newVersion), EventUpdate)
+	}
+
+	update("1", "2")
+	update("2", "3")
+
+	// the worker reads the latest manifest, so only the old spec of the first update matters
+	event := popClusterEvent(t, c)
+	if event.EventType != EventUpdate || event.OldSpec.ResourceVersion != "1" {
+		t.Errorf("expected update based on version 1, got %s based on version %s", event.EventType, event.OldSpec.ResourceVersion)
+	}
+	if pending := c.clusterEventStores[0].List(); len(pending) != 0 {
+		t.Errorf("expected both updates to be combined, still pending: %v", pending)
+	}
+
+	// the worker might have read the manifest already, so this one needs an event of its own
+	update("3", "4")
+	if event := popClusterEvent(t, c); event.OldSpec.ResourceVersion != "3" {
+		t.Errorf("expected update based on version 3, got version %s", event.OldSpec.ResourceVersion)
+	}
+}
+
+func TestDeleteDiscardsPendingEvents(t *testing.T) {
+	c := newPostgresqlTestControllerWithQueues()
+	c.opConfig.EnableOwnerReferences = util.True() // allows deletion without annotations
+
+	c.queueClusterEvent(testPostgresqlVersion("acid-test", "1"), testPostgresqlVersion("acid-test", "2"), EventUpdate)
+	c.queueClusterEvent(nil, testPostgresqlVersion("acid-test", "2"), EventSync)
+	c.queueClusterEvent(nil, testPostgresqlVersion("acid-other", "1"), EventSync)
+	c.queueClusterEvent(testPostgresqlVersion("acid-test", "2"), nil, EventDelete)
+
+	var got []string
+	c.clusterEventQueues[0].Close() // a closed queue still hands out the remaining events
+	for {
+		obj, err := c.clusterEventQueues[0].Pop(func(interface{}, bool) error { return nil })
+		if err != nil {
+			break
+		}
+		event := obj.(ClusterEvent)
+		got = append(got, fmt.Sprintf("%s %s", event.EventType, event.ClusterName.Name))
+	}
+	sort.Strings(got)
+
+	expected := []string{fmt.Sprintf("%s acid-test", EventDelete), fmt.Sprintf("%s acid-other", EventSync)}
+	sort.Strings(expected)
+	if !reflect.DeepEqual(got, expected) {
+		t.Errorf("expected queued events %v, got %v", expected, got)
+	}
+}
+
+// A worker processing an event must not block queueing, because the informer handler queueing
+// the event serves all clusters. On shutdown the events still pending must not be processed.
+func TestBusyWorkerDoesNotBlockQueueing(t *testing.T) {
+	c := newPostgresqlTestControllerWithQueues()
+	processing := make(chan string, 2)
+	release := make(chan struct{})
+	acidClient := fakeacidv1.NewSimpleClientset()
+	acidClient.PrependReactor("get", "postgresqls", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		processing <- action.(k8stesting.GetAction).GetName()
+		<-release
+		return true, nil, errors.New("test: stop processing here")
+	})
+	c.KubeClient = k8sutil.KubernetesClient{PostgresqlsGetter: acidClient.AcidV1()}
+
+	stopCh := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go c.processClusterEventsQueue(0, stopCh, &wg)
+
+	c.queueClusterEvent(nil, testPostgresqlVersion("acid-busy", "1"), EventSync)
+	select {
+	case <-processing:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker did not start processing")
+	}
+
+	queued := make(chan struct{})
+	go func() {
+		c.queueClusterEvent(nil, testPostgresqlVersion("acid-waiting", "1"), EventSync)
+		close(queued)
+	}()
+	select {
+	case <-queued:
+	case <-time.After(5 * time.Second):
+		t.Error("queueing an event is blocked by the busy worker")
+	}
+
+	close(stopCh)
+	close(release)
+	wg.Wait()
+	<-queued
+	select {
+	case name := <-processing:
+		t.Errorf("event of %q was processed after shutdown", name)
+	default:
+	}
+}
+
+func TestClusterListAndSync(t *testing.T) {
+	healthy := acidv1.Postgresql{ObjectMeta: metav1.ObjectMeta{Name: "acid-healthy", Namespace: "default", UID: "uid-healthy"},
+		Status: acidv1.PostgresStatus{PostgresClusterStatus: acidv1.ClusterStatusRunning}}
+	failed := acidv1.Postgresql{ObjectMeta: metav1.ObjectMeta{Name: "acid-failed", Namespace: "default", UID: "uid-failed"},
+		Status: acidv1.PostgresStatus{PostgresClusterStatus: acidv1.ClusterStatusUpdateFailed}}
+	now := time.Now()
+
+	tests := []struct {
+		name          string
+		repairPeriod  time.Duration
+		sinceSync     time.Duration
+		sinceRepair   time.Duration
+		expectedTick  time.Duration
+		expectedEvent EventType
+		expectedCount int
+	}{
+		{"sync due", 5 * time.Minute, 30 * time.Minute, 5 * time.Minute, 5 * time.Minute, EventSync, 2},
+		{"sync due with tick arriving early", 5 * time.Minute, 30*time.Minute - time.Second, 5 * time.Minute, 5 * time.Minute, EventSync, 2},
+		{"repair due between syncs", 5 * time.Minute, 10 * time.Minute, 5 * time.Minute, 5 * time.Minute, EventRepair, 1},
+		{"repair due with tick arriving early", 5 * time.Minute, 10 * time.Minute, 5*time.Minute - time.Second, 5 * time.Minute, EventRepair, 1},
+		{"nothing due", 5 * time.Minute, 2 * time.Minute, 2 * time.Minute, 5 * time.Minute, "", 0},
+		{"repair disabled", -time.Second, 10 * time.Minute, 10 * time.Minute, 30 * time.Minute, "", 0},
+		{"repair disabled with zero", 0, 10 * time.Minute, 10 * time.Minute, 30 * time.Minute, "", 0},
+		{"repair period longer than resync", time.Hour, 30 * time.Minute, 30 * time.Minute, 30 * time.Minute, EventSync, 2},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newPostgresqlTestControllerWithQueues()
+			c.controllerID = "" // own the clusters without a controller annotation
+			c.opConfig.ResyncPeriod = &metav1.Duration{Duration: 30 * time.Minute}
+			c.opConfig.RepairPeriod = &metav1.Duration{Duration: tt.repairPeriod}
+			// the list kind of the CRD is registered as "postgresqlList", which the fake object tracker cannot list
+			acidClient := fakeacidv1.NewSimpleClientset()
+			acidClient.PrependReactor("list", "postgresqls", func(k8stesting.Action) (bool, runtime.Object, error) {
+				return true, &acidv1.PostgresqlList{Items: []acidv1.Postgresql{*healthy.DeepCopy(), *failed.DeepCopy()}}, nil
+			})
+			c.KubeClient = k8sutil.KubernetesClient{PostgresqlsGetter: acidClient.AcidV1()}
+			c.lastClusterSyncTime = now.Add(-tt.sinceSync).Unix()
+			c.lastClusterRepairTime = now.Add(-tt.sinceRepair).Unix()
+
+			if tick := c.resyncTickPeriod(); tick != tt.expectedTick {
+				t.Errorf("expected tick period %v, got %v", tt.expectedTick, tick)
+			}
+			if err := c.clusterListAndSync(now); err != nil {
+				t.Fatalf("clusterListAndSync failed: %v", err)
+			}
+
+			queued := c.clusterEventStores[0].List()
+			if len(queued) != tt.expectedCount {
+				t.Fatalf("expected %d queued events, got %d", tt.expectedCount, len(queued))
+			}
+			for _, obj := range queued {
+				if e := obj.(ClusterEvent); e.EventType != tt.expectedEvent {
+					t.Errorf("expected %s event, got %s for %s", tt.expectedEvent, e.EventType, e.ClusterName)
+				}
+			}
+			// the time of the tick is recorded, not the time when queueing finished
+			if tt.expectedEvent == EventSync && c.lastClusterSyncTime != now.Unix() {
+				t.Errorf("expected last sync time %d, got %d", now.Unix(), c.lastClusterSyncTime)
+			}
+			if tt.expectedEvent != "" && c.lastClusterRepairTime != now.Unix() {
+				t.Errorf("expected last repair time %d, got %d", now.Unix(), c.lastClusterRepairTime)
+			}
+		})
 	}
 }
