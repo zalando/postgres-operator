@@ -7,7 +7,7 @@ Wanna contribute to the Postgres Operator? Yay - here is how!
 Before filing an issue, if you have a question about Postgres Operator or have
 a problem using it, please read the [concepts](docs/index.md) page or use the
 different guides that we provide for [users](docs/user.md),
-[developers](docs/developer.md) or [admins](docs/administrator). Also double
+[developers](docs/developer.md) or [admins](docs/administrator.md). Also double
 check with the current issues on our [Issues Tracker](https://github.com/zalando/postgres-operator/issues).
 
 ## Contributing a pull request

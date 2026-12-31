@@ -405,7 +405,7 @@ configuration they are grouped under the `kubernetes` key.
   PDB is enabled by default to protect the cluster from voluntarily disruptions
   and hence unwanted DB downtime. However, on some cloud providers it could be
   necessary to temporarily disabled it, e.g. for node updates. See
-  [admin docs](../administrator.md#pod-disruption-budget) for more information.
+  [admin docs](../administrator.md#pod-disruption-budgets) for more information.
   Default is true.
 
 * **enable_cross_namespace_secret**
@@ -495,7 +495,7 @@ configuration they are grouped under the `kubernetes` key.
   If a `nodeAffinity` is also specified in the postgres cluster manifest
   it will get merged with the `node_readiness_label` affinity on the pods.
   The merge strategy can be configured - it can either be "AND" or "OR".
-  See [user docs](../user.md#use-taints-tolerations-and-node-affinity-for-dedicated-postgresql-nodes)
+  See [user docs](../user.md#use-taints-tolerations-node-affinity-and-topology-spread-constraint-for-dedicated-postgresql-nodes)
   for more details. Default is "OR".
 
 * **toleration**

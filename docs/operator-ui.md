@@ -13,7 +13,7 @@ text fields. The cluster name is composed of the team plus given name. Among the
 available options are [enabling load balancers](administrator.md#load-balancers-and-allowed-ip-ranges),
 [volume size](user.md#increase-volume-size),
 [users and databases](user.md#manifest-roles) and
-[pod resources](cluster-manifest.md#postgres-container-resources).
+[pod resources](reference/cluster_manifest.md#postgres-container-resources).
 
 ![pgui-new-cluster](diagrams/pgui-new-cluster.png "Create a new cluster")
 
