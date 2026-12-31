@@ -304,8 +304,9 @@ func (c *Cluster) readPgUsersFromDatabase(userNames []string) (users spec.PgUser
 			parameters[fields[0]] = fields[1]
 		}
 
-		// consider NOLOGIN roles with deleted suffix as deprecated users
-		if strings.HasSuffix(rolname, c.OpConfig.RoleDeletionSuffix) && !rolcanlogin {
+		// consider roles with deleted suffix as deprecated users, even if an earlier
+		// partial deprecation left LOGIN enabled
+		if c.OpConfig.RoleDeletionSuffix != "" && strings.HasSuffix(rolname, c.OpConfig.RoleDeletionSuffix) {
 			roldeleted = true
 		}
 
