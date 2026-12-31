@@ -4749,3 +4749,51 @@ func TestTopologySpreadConstraints(t *testing.T) {
 	assert.Equal(t, cluster.labelsSet(true), labels.Set(constraint.LabelSelector.MatchLabels))
 	assert.Nil(t, pg.Spec.TopologySpreadConstraints[0].LabelSelector, "generating the statefulset must not mutate the spec")
 }
+
+func TestAddAdditionalVolumesSkipsRejectedAndMixedAll(t *testing.T) {
+	c := New(Config{}, k8sutil.KubernetesClient{}, acidv1.Postgresql{}, logger, eventRecorder)
+	podSpec := &v1.PodSpec{
+		Containers: []v1.Container{
+			{Name: constants.PostgresContainerName},
+			{Name: "sidecar"},
+		},
+	}
+
+	additionalVolumes := []acidv1.AdditionalVolume{
+		{
+			Name:             "vol-a",
+			MountPath:        "/mnt/a",
+			TargetContainers: []string{constants.PostgresContainerName},
+		},
+		{
+			Name:             "vol-dup-path",
+			MountPath:        "/mnt/a",
+			TargetContainers: []string{constants.PostgresContainerName},
+		},
+		{
+			Name:             "vol-pgdata",
+			MountPath:        constants.PostgresDataMount,
+			TargetContainers: []string{constants.PostgresContainerName},
+		},
+		{
+			Name:             "vol-mixed-all",
+			MountPath:        "/mnt/mixed",
+			TargetContainers: []string{"all", constants.PostgresContainerName},
+		},
+	}
+
+	c.addAdditionalVolumes(podSpec, additionalVolumes)
+
+	var volumeNames []string
+	for _, v := range podSpec.Volumes {
+		volumeNames = append(volumeNames, v.Name)
+	}
+	assert.Equal(t, []string{"vol-a"}, volumeNames)
+
+	var pgMounts []string
+	for _, m := range podSpec.Containers[0].VolumeMounts {
+		pgMounts = append(pgMounts, m.Name)
+	}
+	assert.Equal(t, []string{"vol-a"}, pgMounts)
+	assert.Empty(t, podSpec.Containers[1].VolumeMounts)
+}

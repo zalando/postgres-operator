@@ -1794,7 +1794,8 @@ func (c *Cluster) addAdditionalVolumes(podSpec *v1.PodSpec,
 
 	volumes := podSpec.Volumes
 	mountPaths := map[string]acidv1.AdditionalVolume{}
-	for i, additionalVolume := range additionalVolumes {
+	acceptedVolumes := make([]acidv1.AdditionalVolume, 0, len(additionalVolumes))
+	for _, additionalVolume := range additionalVolumes {
 		if previousVolume, exist := mountPaths[additionalVolume.MountPath]; exist {
 			msg := "volume %+v cannot be mounted to the same path as %+v"
 			c.logger.Warningf(msg, additionalVolume, previousVolume)
@@ -1810,16 +1811,14 @@ func (c *Cluster) addAdditionalVolumes(podSpec *v1.PodSpec,
 		// if no target container is defined assign it to postgres container
 		if len(additionalVolume.TargetContainers) == 0 {
 			postgresContainer := getPostgresContainer(podSpec)
-			additionalVolumes[i].TargetContainers = []string{postgresContainer.Name}
+			additionalVolume.TargetContainers = []string{postgresContainer.Name}
 		}
 
-		for _, target := range additionalVolume.TargetContainers {
-			if target == "all" && len(additionalVolume.TargetContainers) != 1 {
-				msg := `target containers could be either "all" or a list
-						of containers, mixing those is not allowed, %+v`
-				c.logger.Warningf(msg, additionalVolume)
-				continue
-			}
+		if slices.Contains(additionalVolume.TargetContainers, "all") && len(additionalVolume.TargetContainers) != 1 {
+			msg := `target containers could be either "all" or a list
+					of containers, mixing those is not allowed, %+v`
+			c.logger.Warningf(msg, additionalVolume)
+			continue
 		}
 
 		volumes = append(volumes,
@@ -1830,13 +1829,14 @@ func (c *Cluster) addAdditionalVolumes(podSpec *v1.PodSpec,
 		)
 
 		mountPaths[additionalVolume.MountPath] = additionalVolume
+		acceptedVolumes = append(acceptedVolumes, additionalVolume)
 	}
 
-	c.logger.Infof("Mount additional volumes: %+v", additionalVolumes)
+	c.logger.Infof("Mount additional volumes: %+v", acceptedVolumes)
 
 	for i := range podSpec.Containers {
 		mounts := podSpec.Containers[i].VolumeMounts
-		for _, additionalVolume := range additionalVolumes {
+		for _, additionalVolume := range acceptedVolumes {
 			for _, target := range additionalVolume.TargetContainers {
 				if podSpec.Containers[i].Name == target || target == "all" {
 					v := v1.VolumeMount{
