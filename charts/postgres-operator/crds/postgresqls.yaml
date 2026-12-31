@@ -2404,6 +2404,12 @@ spec:
                 properties:
                   failsafe_mode:
                     type: boolean
+                  ignore_slots:
+                    items:
+                      additionalProperties:
+                        type: string
+                      type: object
+                    type: array
                   initdb:
                     additionalProperties:
                       type: string
