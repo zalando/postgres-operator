@@ -343,6 +343,16 @@ func (c *Cluster) annotationsSet(annotations map[string]string) map[string]strin
 	return nil
 }
 
+// volumeAnnotations returns the annotations for the data volume claims: the ones set under
+// volume.annotations in the manifest plus the inherited annotations of the postgresql object.
+func (c *Cluster) volumeAnnotations(volumeAnnotations map[string]string) map[string]string {
+	annotations := make(map[string]string, len(volumeAnnotations))
+	for k, v := range volumeAnnotations {
+		annotations[k] = v
+	}
+	return c.annotationsSet(annotations)
+}
+
 func (c *Cluster) waitForPodState(ctx context.Context, subscriber *podSubscription, stopCh <-chan struct{}, matches func(*v1.Pod) bool) (*v1.Pod, error) {
 	if c.PodInformer == nil {
 		return nil, fmt.Errorf("pod informer is not configured")
