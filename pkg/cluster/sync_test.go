@@ -424,6 +424,72 @@ func TestPodAnnotationsSync(t *testing.T) {
 	}
 }
 
+func TestSyncStatusDependsOnRunningPostgres(t *testing.T) {
+	running := v1.ContainerState{Running: &v1.ContainerStateRunning{}}
+	waiting := v1.ContainerState{Waiting: &v1.ContainerStateWaiting{}}
+	pendingPod := v1.PodStatus{Phase: v1.PodPending}
+	runningPod := v1.PodStatus{Phase: v1.PodRunning, ContainerStatuses: []v1.ContainerStatus{
+		{Name: constants.PostgresContainerName, State: running},
+	}}
+	crashingPod := v1.PodStatus{Phase: v1.PodRunning, ContainerStatuses: []v1.ContainerStatus{
+		{Name: constants.PostgresContainerName, State: waiting},
+		{Name: "sidecar", State: running},
+	}}
+	podWithStartingSidecar := v1.PodStatus{Phase: v1.PodPending, ContainerStatuses: []v1.ContainerStatus{
+		{Name: constants.PostgresContainerName, State: running},
+		{Name: "sidecar", State: waiting},
+	}}
+
+	tests := []struct {
+		name              string
+		numberOfInstances int32
+		pods              []v1.PodStatus
+		expectedStatus    string
+	}{
+		{"all pods are pending", 2, []v1.PodStatus{pendingPod, pendingPod}, acidv1.ClusterStatusSyncFailed},
+		{"there are no pods", 2, nil, acidv1.ClusterStatusSyncFailed},
+		{"Postgres is crashing", 1, []v1.PodStatus{crashingPod}, acidv1.ClusterStatusSyncFailed},
+		{"one of two pods is running", 2, []v1.PodStatus{pendingPod, runningPod}, acidv1.ClusterStatusRunning},
+		{"sidecar is still starting", 1, []v1.PodStatus{podWithStartingSidecar}, acidv1.ClusterStatusRunning},
+		{"cluster is scaled down to zero", 0, nil, acidv1.ClusterStatusRunning},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client, _ := newFakeK8sAnnotationsClient()
+			cluster, err := newInheritedAnnotationsCluster(client)
+			assert.NoError(t, err)
+
+			// the test cluster has two pods without a status, replace them
+			pods, err := cluster.listPods()
+			assert.NoError(t, err)
+			for i, pod := range pods {
+				assert.NoError(t, client.Pods(namespace).Delete(context.TODO(), pod.Name, metav1.DeleteOptions{}))
+				if i < len(tt.pods) {
+					pod.Status = tt.pods[i]
+					_, err = client.Pods(namespace).Create(context.TODO(), &pod, metav1.CreateOptions{})
+					assert.NoError(t, err)
+				}
+			}
+
+			// these pods have no Patroni API, so ask only once
+			cluster.OpConfig.PatroniAPICheckTimeout = cluster.OpConfig.PatroniAPICheckInterval
+
+			cluster.Status.PostgresClusterStatus = acidv1.ClusterStatusAddFailed
+			newSpec := cluster.Postgresql.DeepCopy()
+			newSpec.Spec.NumberOfInstances = tt.numberOfInstances
+
+			err = cluster.Sync(newSpec)
+			if tt.expectedStatus == acidv1.ClusterStatusRunning {
+				assert.NoError(t, err)
+			} else {
+				assert.ErrorContains(t, err, "no pod has a running Postgres container")
+			}
+			assert.Equal(t, tt.expectedStatus, cluster.Status.PostgresClusterStatus)
+		})
+	}
+}
+
 func TestCheckAndSetGlobalPostgreSQLConfiguration(t *testing.T) {
 	testName := "test config comparison"
 	client, _ := newFakeK8sSyncClient()
