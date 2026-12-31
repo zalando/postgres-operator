@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"errors"
 	"fmt"
 	"reflect"
 	"testing"
@@ -8,11 +9,15 @@ import (
 	b64 "encoding/base64"
 
 	"github.com/stretchr/testify/assert"
+	acidv1 "github.com/zalando/postgres-operator/v2/pkg/apis/acid.zalan.do/v1"
+	fakeacidv1 "github.com/zalando/postgres-operator/v2/pkg/generated/clientset/versioned/fake"
 	"github.com/zalando/postgres-operator/v2/pkg/spec"
 	"github.com/zalando/postgres-operator/v2/pkg/util/config"
 	"github.com/zalando/postgres-operator/v2/pkg/util/k8sutil"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 const (
@@ -487,4 +492,29 @@ func TestUnderstandingMapsAndReferences(t *testing.T) {
 	if &teams == &(ssc.sub.teammap) {
 		t.Errorf("Identical maps")
 	}
+}
+
+// A failed reload must not drop the team members: with team member deprecation
+// enabled the next sync would rename their roles and revoke LOGIN.
+func TestLoadPostgresTeamsKeepsMapOnListError(t *testing.T) {
+	acidClient := fakeacidv1.NewSimpleClientset(&acidv1.PostgresTeam{
+		ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: v1.NamespaceDefault},
+		Spec: acidv1.PostgresTeamSpec{
+			AdditionalMembers: map[string]acidv1.Users{"acid": {"foo"}},
+		},
+	})
+
+	c := newUtilTestController()
+	c.opConfig.WatchedNamespace = v1.NamespaceDefault
+	c.KubeClient.PostgresTeamsGetter = acidClient.AcidV1()
+
+	c.loadPostgresTeams()
+	assert.Equal(t, []string{"foo"}, c.pgTeamMap["acid"].AdditionalMembers)
+
+	acidClient.PrependReactor("list", "postgresteams", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("etcdserver: request timed out")
+	})
+
+	c.loadPostgresTeams()
+	assert.Equal(t, []string{"foo"}, c.pgTeamMap["acid"].AdditionalMembers)
 }
