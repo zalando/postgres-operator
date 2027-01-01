@@ -687,8 +687,8 @@ func compareResources(a *v1.ResourceRequirements, b *v1.ResourceRequirements) bo
 }
 
 func compareResourcesAssumeFirstNotNil(a *v1.ResourceRequirements, b *v1.ResourceRequirements) bool {
-	if b == nil || (len(b.Requests) == 0) {
-		return len(a.Requests) == 0
+	if b == nil {
+		return len(a.Requests) == 0 && len(a.Limits) == 0
 	}
 	for k, v := range a.Requests {
 		if (&v).Cmp(b.Requests[k]) != 0 {

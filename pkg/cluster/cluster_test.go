@@ -2601,3 +2601,83 @@ func TestPgUsersCacheKeepsRemovedTeamMembersUntilDeprecated(t *testing.T) {
 	}
 	cl.OpConfig.EnableTeamMemberDeprecation = false
 }
+
+func TestCompareResourcesLimitsWithoutRequests(t *testing.T) {
+	testCases := []struct {
+		name string
+		a    *v1.ResourceRequirements
+		b    *v1.ResourceRequirements
+		want bool
+	}{
+		{
+			name: "different limits with empty requests",
+			a: &v1.ResourceRequirements{
+				Limits: v1.ResourceList{
+					v1.ResourceMemory: resource.MustParse("1Gi"),
+				},
+			},
+			b: &v1.ResourceRequirements{
+				Limits: v1.ResourceList{
+					v1.ResourceMemory: resource.MustParse("2Gi"),
+				},
+			},
+			want: false,
+		},
+		{
+			name: "limit set vs nil",
+			a: &v1.ResourceRequirements{
+				Limits: v1.ResourceList{
+					v1.ResourceMemory: resource.MustParse("1Gi"),
+				},
+			},
+			b:    nil,
+			want: false,
+		},
+		{
+			name: "nil vs limit set",
+			a:    nil,
+			b: &v1.ResourceRequirements{
+				Limits: v1.ResourceList{
+					v1.ResourceMemory: resource.MustParse("1Gi"),
+				},
+			},
+			want: false,
+		},
+		{
+			name: "limit added to empty struct",
+			a:    &v1.ResourceRequirements{},
+			b: &v1.ResourceRequirements{
+				Limits: v1.ResourceList{
+					v1.ResourceCPU: resource.MustParse("500m"),
+				},
+			},
+			want: false,
+		},
+		{
+			name: "same limits with empty requests",
+			a: &v1.ResourceRequirements{
+				Limits: v1.ResourceList{
+					v1.ResourceMemory: resource.MustParse("1Gi"),
+				},
+			},
+			b: &v1.ResourceRequirements{
+				Limits: v1.ResourceList{
+					v1.ResourceMemory: resource.MustParse("1Gi"),
+				},
+			},
+			want: true,
+		},
+		{
+			name: "empty struct vs nil",
+			a:    &v1.ResourceRequirements{},
+			b:    nil,
+			want: true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, compareResources(tc.a, tc.b))
+		})
+	}
+}
