@@ -3,6 +3,7 @@ package cluster
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -811,26 +812,26 @@ func TestSyncStandbyClusterConfiguration(t *testing.T) {
 	cluster.Name = clusterName
 	cluster.Namespace = namespace
 
-	// mocking a config after getConfig is called
 	mockClient := mocks.NewMockHTTPClient(ctrl)
-	configJson := `{"ttl": 20}`
-	r := io.NopCloser(bytes.NewReader([]byte(configJson)))
-	response := http.Response{
-		StatusCode: 200,
-		Body:       r,
-	}
-	mockClient.EXPECT().Get(gomock.Any()).Return(&response, nil).AnyTimes()
+	mockClient.EXPECT().Get(gomock.Any()).DoAndReturn(func(string) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewBufferString(`{"ttl":20}`))}, nil
+	}).AnyTimes()
+	cluster.patroni = patroni.New(patroniLogger, mockClient)
 
-	// mocking a config after setConfig is called
-	standbyJson := `{"standby_cluster":{"create_replica_methods":["bootstrap_standby_with_wale","basebackup_fast_xlog"],"restore_command":"envdir \"/run/etc/wal-e.d/env-standby\" /scripts/restore_command.sh \"%f\" \"%p\""}}`
-	r = io.NopCloser(bytes.NewReader([]byte(standbyJson)))
-	response = http.Response{
-		StatusCode: 200,
-		Body:       r,
+	// Inspect the PATCH itself so an omitted key is distinct from an explicit null.
+	syncStandby := func(previous *acidv1.StandbyDescription) map[string]interface{} {
+		t.Helper()
+		var patch map[string]map[string]interface{}
+		mockClient.EXPECT().Do(gomock.Any()).DoAndReturn(func(req *http.Request) (*http.Response, error) {
+			assert.Equal(t, http.MethodPatch, req.Method)
+			assert.Equal(t, "/config", req.URL.Path)
+			assert.NoError(t, json.NewDecoder(req.Body).Decode(&patch))
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+		})
+		assert.NoError(t, cluster.syncStandbyClusterConfiguration(previous))
+		assert.Contains(t, patch, "standby_cluster")
+		return patch["standby_cluster"]
 	}
-	mockClient.EXPECT().Do(gomock.Any()).Return(&response, nil).AnyTimes()
-	p := patroni.New(patroniLogger, mockClient)
-	cluster.patroni = p
 
 	mockPod := newMockPod("192.168.100.1")
 	mockPod.Name = fmt.Sprintf("%s-0", clusterName)
@@ -857,47 +858,33 @@ func TestSyncStandbyClusterConfiguration(t *testing.T) {
 	cluster.syncStatefulSet()
 	updatedSts := cluster.Statefulset
 
-	// check that pods do not have a STANDBY_* environment variable
+	// Check the archive-based standby method.
 	assert.Contains(t, updatedSts.Spec.Template.Spec.Containers[0].Env, v1.EnvVar{Name: "STANDBY_METHOD", Value: "STANDBY_WITH_WALE"})
 
-	// this should update the Patroni config
-	err = cluster.syncStandbyClusterConfiguration()
-	assert.NoError(t, err)
+	standby := syncStandby(nil)
+	assert.NotContains(t, standby, "primary_slot_name")
+	assert.Contains(t, standby, "restore_command")
 
-	configJson = `{"standby_cluster":{"create_replica_methods":["bootstrap_standby_with_wale","basebackup_fast_xlog"],"restore_command":"envdir \"/run/etc/wal-e.d/env-standby\" /scripts/restore_command.sh \"%f\" \"%p\""}, "ttl": 20}`
-	r = io.NopCloser(bytes.NewReader([]byte(configJson)))
-	response = http.Response{
-		StatusCode: 200,
-		Body:       r,
-	}
-	mockClient.EXPECT().Get(gomock.Any()).Return(&response, nil).AnyTimes()
-
-	pods, err := cluster.listPods()
-	assert.NoError(t, err)
-
-	_, _, err = cluster.patroni.GetConfig(&pods[0])
-	assert.NoError(t, err)
-	// ToDo extend GetConfig to return standy_cluster setting to compare
-	/*
-		defaultStandbyParameters := map[string]interface{}{
-			"create_replica_methods": []string{"bootstrap_standby_with_wale", "basebackup_fast_xlog"},
-			"restore_command":        "envdir \"/run/etc/wal-e.d/env-standby\" /scripts/restore_command.sh \"%f\" \"%p\"",
-		}
-		assert.True(t, reflect.DeepEqual(defaultStandbyParameters, standbyCluster))
-	*/
-	// remove standby section
-	cluster.Spec.StandbyCluster = &acidv1.StandbyDescription{}
+	// Promote the standby by removing the entire section.
+	previous := cluster.Spec.StandbyCluster
+	cluster.Spec.StandbyCluster = nil
 	cluster.syncStatefulSet()
 	updatedSts2 := cluster.Statefulset
-
-	// check that pods do not have a STANDBY_* environment variable
 	assert.NotContains(t, updatedSts2.Spec.Template.Spec.Containers[0].Env, v1.EnvVar{Name: "STANDBY_METHOD", Value: "STANDBY_WITH_WALE"})
+	assert.Nil(t, syncStandby(previous))
 
-	// this should update the Patroni config again
-	err = cluster.syncStandbyClusterConfiguration()
-	assert.NoError(t, err)
+	// Demote a primary without configuring a replication slot.
+	cluster.Spec.StandbyCluster = &acidv1.StandbyDescription{
+		StandbyHost: "remote-primary.example.com",
+		StandbyPort: "5433",
+	}
+	standby = syncStandby(nil)
+	assert.Equal(t, "remote-primary.example.com", standby["host"])
+	assert.Equal(t, "5433", standby["port"])
+	assert.NotContains(t, standby, "primary_slot_name")
 
-	// test with standby_host, standby_port and standby_primary_slot_name
+	// Configure a slot on the existing standby.
+	previous = cluster.Spec.StandbyCluster
 	cluster.Spec.StandbyCluster = &acidv1.StandbyDescription{
 		StandbyHost:            "remote-primary.example.com",
 		StandbyPort:            "5433",
@@ -911,11 +898,10 @@ func TestSyncStandbyClusterConfiguration(t *testing.T) {
 	assert.Contains(t, updatedSts4.Spec.Template.Spec.Containers[0].Env, v1.EnvVar{Name: "STANDBY_PORT", Value: "5433"})
 	assert.Contains(t, updatedSts4.Spec.Template.Spec.Containers[0].Env, v1.EnvVar{Name: "STANDBY_PRIMARY_SLOT_NAME", Value: "standby_slot"})
 
-	// this should update the Patroni config with host, port and primary_slot_name
-	err = cluster.syncStandbyClusterConfiguration()
-	assert.NoError(t, err)
+	assert.Equal(t, "standby_slot", syncStandby(previous)["primary_slot_name"])
 
-	// test property deletion: remove standby_primary_slot_name
+	// Removing a previously configured slot requires an explicit null.
+	previous = cluster.Spec.StandbyCluster
 	cluster.Spec.StandbyCluster = &acidv1.StandbyDescription{
 		StandbyHost: "remote-primary.example.com",
 		StandbyPort: "5433",
@@ -928,9 +914,14 @@ func TestSyncStandbyClusterConfiguration(t *testing.T) {
 	assert.Contains(t, updatedSts5.Spec.Template.Spec.Containers[0].Env, v1.EnvVar{Name: "STANDBY_PORT", Value: "5433"})
 	assert.NotContains(t, updatedSts5.Spec.Template.Spec.Containers[0].Env, v1.EnvVar{Name: "STANDBY_PRIMARY_SLOT_NAME", Value: "standby_slot"})
 
-	// this should update the Patroni config and set primary_slot_name to nil
-	err = cluster.syncStandbyClusterConfiguration()
-	assert.NoError(t, err)
+	standby = syncStandby(previous)
+	assert.Contains(t, standby, "primary_slot_name")
+	assert.Nil(t, standby["primary_slot_name"])
+
+	// Subsequent updates without a slot should omit the key again.
+	previous = cluster.Spec.StandbyCluster
+	cluster.Spec.StandbyCluster = &acidv1.StandbyDescription{StandbyHost: "another-primary.example.com"}
+	assert.NotContains(t, syncStandby(previous), "primary_slot_name")
 }
 
 func TestUpdateSecret(t *testing.T) {
